@@ -56,7 +56,7 @@ private:
 
     alignas(64) std::atomic<size_t> head_{0};
     alignas(64) std::atomic<size_t> tail_{0};
-    std::array<T, Capacity> buffer_{};
+    alignas(64) std::array<T, Capacity> buffer_{};
 };
 
 }  // namespace midiseq

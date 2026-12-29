@@ -35,7 +35,9 @@ MidiPortsDialog::MidiPortsDialog(AlsaMidiBackend& backend, QWidget* parent)
     out_hdr->addWidget(new QLabel(QStringLiteral("MIDI Output Destinations (Writable Ports):"), this));
     out_hdr->addStretch(1);
     auto* syxg_btn = new QPushButton(QStringLiteral("Connect SYXG100"), this);
+    syxg_btn->setToolTip(QStringLiteral("Connect MIDI Out to SYXG100-Hybrid / MIDI In"));
     auto* refresh_out_btn = new QPushButton(QStringLiteral("Refresh MIDI Out"), this);
+    refresh_out_btn->setToolTip(QStringLiteral("Rescan available ALSA MIDI Output ports"));
     out_hdr->addWidget(syxg_btn);
     out_hdr->addWidget(refresh_out_btn);
     root->addLayout(out_hdr);
@@ -48,6 +50,7 @@ MidiPortsDialog::MidiPortsDialog(AlsaMidiBackend& backend, QWidget* parent)
     in_hdr->addWidget(new QLabel(QStringLiteral("MIDI Input Sources (Readable Ports):"), this));
     in_hdr->addStretch(1);
     auto* refresh_in_btn = new QPushButton(QStringLiteral("Refresh MIDI In"), this);
+    refresh_in_btn->setToolTip(QStringLiteral("Rescan available ALSA MIDI Input ports"));
     in_hdr->addWidget(refresh_in_btn);
     root->addLayout(in_hdr);
 
@@ -60,9 +63,13 @@ MidiPortsDialog::MidiPortsDialog(AlsaMidiBackend& backend, QWidget* parent)
 
     auto* btn_row = new QHBoxLayout();
     auto* refresh_all_btn = new QPushButton(QStringLiteral("Refresh All"), this);
+    refresh_all_btn->setToolTip(QStringLiteral("Rescan both ALSA MIDI In and Out ports"));
     auto* apply_btn = new QPushButton(QStringLiteral("Apply"), this);
+    apply_btn->setToolTip(QStringLiteral("Apply selected MIDI port connections without closing"));
     auto* ok_btn = new QPushButton(QStringLiteral("OK"), this);
+    ok_btn->setToolTip(QStringLiteral("Apply selected MIDI port connections and close"));
     auto* cancel_btn = new QPushButton(QStringLiteral("Cancel"), this);
+    cancel_btn->setToolTip(QStringLiteral("Close without changing MIDI port connections"));
     ok_btn->setDefault(true);
 
     btn_row->addWidget(refresh_all_btn);
@@ -158,6 +165,7 @@ void MidiPortsDialog::onConnectDefaultSyxg() {
     AlsaPortInfo matched;
     std::string err;
     if (backend_.connectDefaultOutput(kDefaultSyxgClientName, kDefaultSyxgPortName, &matched, &err)) {
+        modified_ = true;
         backend_.refreshConnectionsFromAlsa();
         populateOutputList();
         status_label_->setText(
@@ -215,6 +223,7 @@ bool MidiPortsDialog::applySelections() {
         }
     }
 
+    modified_ = true;
     if (!errors.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("ALSA Connection Error"), errors.join(QLatin1Char('\n')));
         return false;

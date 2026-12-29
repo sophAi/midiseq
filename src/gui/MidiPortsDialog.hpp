@@ -14,6 +14,7 @@ class MidiPortsDialog : public QDialog {
 
 public:
     explicit MidiPortsDialog(AlsaMidiBackend& backend, QWidget* parent = nullptr);
+    bool wasModified() const noexcept { return modified_; }
 
 private slots:
     void onRefreshAll();
@@ -32,6 +33,7 @@ private:
     QLabel* status_label_ = nullptr;
     QListWidget* out_list_ = nullptr;
     QListWidget* in_list_ = nullptr;
+    bool modified_ = false;
 };
 
 }  // namespace midiseq::gui

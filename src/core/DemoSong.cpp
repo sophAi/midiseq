@@ -52,6 +52,9 @@ Song buildDefaultDemoSong(double bpm) {
     if (auto* arp_block = song.cloneBlockUnique("CHG", "ARP")) {
         arp_block->name = "Arp (Diatonic7th -> UpDown 1/16)";
         arp_block->default_channel = 2;
+        for (auto& n : arp_block->notesMutable()) {
+            n.channel = 2;
+        }
         arp_block->processors().clear();
         ChordParams arp_cp;
         arp_cp.quality = ChordQuality::Diatonic7th;
@@ -145,6 +148,9 @@ Song buildDefaultDemoSong(double bpm) {
     song.setCell(s2, 2, "ARP2");
     song.setCell(s2, 9, "DR2");
 
+    song.syncClipsFromSteps();
+    song.loop_start_tick = 0;
+    song.loop_end_tick = k4BarTicks;
     return song;
 }
 

@@ -47,8 +47,11 @@ TrackerGrid TrackerProjection::fromBlock(const MidiBlock& block, int min_columns
     };
 
     for (const auto& note : sorted) {
+        if (note.start_tick < 0) {
+            continue;
+        }
         const Tick start_row_tick = note.start_tick / grid.ticks_per_row;
-        if (start_row_tick < 0 || start_row_tick >= grid.num_rows) {
+        if (start_row_tick >= grid.num_rows) {
             continue;
         }
         const int start_row = static_cast<int>(start_row_tick);
@@ -59,7 +62,7 @@ TrackerGrid TrackerProjection::fromBlock(const MidiBlock& block, int min_columns
         for (int c = 0; c < grid.num_columns; ++c) {
             const auto& cell = grid.rows[static_cast<size_t>(start_row)].columns[static_cast<size_t>(c)];
             if (col_busy_until[static_cast<size_t>(c)] <= note.start_tick &&
-                cell.kind == TrackerCellKind::Empty) {
+                (cell.kind == TrackerCellKind::Empty || cell.kind == TrackerCellKind::NoteOff)) {
                 chosen_col = c;
                 break;
             }
@@ -109,9 +112,15 @@ MidiBlock TrackerProjection::toBlock(const TrackerGrid& grid, const MidiBlock& t
         out.length_ticks = total_ticks;
     }
 
-    for (int c = 0; c < grid.num_columns; ++c) {
-        for (int r = 0; r < grid.num_rows; ++r) {
-            const auto& cell = grid.rows[static_cast<size_t>(r)].columns[static_cast<size_t>(c)];
+    const int safe_rows = std::min(grid.num_rows, static_cast<int>(grid.rows.size()));
+    const int safe_cols = std::max(0, grid.num_columns);
+    for (int c = 0; c < safe_cols; ++c) {
+        for (int r = 0; r < safe_rows; ++r) {
+            const auto& row_cols = grid.rows[static_cast<size_t>(r)].columns;
+            if (c >= static_cast<int>(row_cols.size())) {
+                continue;
+            }
+            const auto& cell = row_cols[static_cast<size_t>(c)];
             if (cell.kind != TrackerCellKind::NoteOn) {
                 continue;
             }
@@ -123,9 +132,12 @@ MidiBlock TrackerProjection::toBlock(const TrackerGrid& grid, const MidiBlock& t
             if (duration <= 0) {
                 // Infer implicit Tracker duration from the next NoteOff or NoteOn in this column.
                 Tick end_tick = total_ticks;
-                for (int r2 = r + 1; r2 < grid.num_rows; ++r2) {
-                    const auto& next_cell =
-                        grid.rows[static_cast<size_t>(r2)].columns[static_cast<size_t>(c)];
+                for (int r2 = r + 1; r2 < safe_rows; ++r2) {
+                    const auto& next_cols = grid.rows[static_cast<size_t>(r2)].columns;
+                    if (c >= static_cast<int>(next_cols.size())) {
+                        continue;
+                    }
+                    const auto& next_cell = next_cols[static_cast<size_t>(c)];
                     if (next_cell.kind == TrackerCellKind::NoteOff) {
                         end_tick = static_cast<Tick>(r2) * tpr + static_cast<Tick>(next_cell.delay_ticks);
                         off_vel = next_cell.off_velocity;
@@ -288,12 +300,13 @@ std::string TrackerProjection::formatGridAscii(const TrackerGrid& grid) {
     }
     oss << std::setfill(' ') << "\n";
 
-    const int sep_len = 5 + grid.num_columns * 22;
+    const int safe_cols = std::max(0, grid.num_columns);
+    const int sep_len = 5 + safe_cols * 22;
     oss << std::string(static_cast<size_t>(sep_len), '-') << "\n";
-
     for (const auto& row : grid.rows) {
         oss << std::setw(3) << std::setfill('0') << row.row_index << std::setfill(' ') << " |";
-        for (int c = 0; c < grid.num_columns; ++c) {
+        const int row_cols = std::min(safe_cols, static_cast<int>(row.columns.size()));
+        for (int c = 0; c < row_cols; ++c) {
             const auto& cell = row.columns[static_cast<size_t>(c)];
             if (cell.kind == TrackerCellKind::Empty) {
                 oss << " ---  ..  ..        |";

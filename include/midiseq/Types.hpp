@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -95,24 +96,64 @@ struct ScheduledEvent {
     MidiMessage msg{};
 };
 
+struct TempoEvent {
+    Tick tick = 0;
+    double bpm = 120.0;      // 20.0..400.0
+};
+
+// SVG-style vector Tempo automation node.
+// When out_bpm >= 20.0, this node is a split/jump point arriving at `bpm`
+// and instantaneously stepping to `out_bpm` at the exact same tick.
+// `curve_tension` in [-1.0 .. +1.0] controls curvature toward the next node:
+//   0.0 = linear, >0.0 = convex (fast initial change), <0.0 = concave (slow start).
+struct TempoNode {
+    Tick tick = 0;
+    double bpm = 120.0;
+    double out_bpm = -1.0;       // < 0 continuous; >= 20.0 split jump exit BPM
+    double curve_tension = 0.0;  // [-1.0 .. +1.0]
+    bool step_hold = false;      // true = hold flat until next node tick
+};
+
+struct GlobalVolumeEvent {
+    Tick tick = 0;
+    uint8_t percent = 100;   // 0..100
+};
+
+enum class GlobalVolumeMode : uint8_t {
+    CC11Expression = 0,
+    CC7Volume = 1,
+};
+
 constexpr int eventOrderPriority(MidiEventType type) {
     switch (type) {
         case MidiEventType::Stop:            return 0;
         case MidiEventType::NoteOff:         return 1;
-        case MidiEventType::ProgramChange:   return 2;
-        case MidiEventType::ControlChange:   return 3;
-        case MidiEventType::PitchBend:       return 4;
-        case MidiEventType::ChannelPressure: return 5;
-        case MidiEventType::NoteOn:          return 6;
-        case MidiEventType::Start:           return 7;
-        case MidiEventType::Continue:        return 8;
-        case MidiEventType::Clock:           return 9;
+        case MidiEventType::ProgramChange:   return 4;
+        case MidiEventType::ControlChange:   return 5;
+        case MidiEventType::PitchBend:       return 6;
+        case MidiEventType::ChannelPressure: return 7;
+        case MidiEventType::NoteOn:          return 8;
+        case MidiEventType::Start:           return 9;
+        case MidiEventType::Continue:        return 10;
+        case MidiEventType::Clock:           return 11;
     }
-    return 10;
+    return 12;
+}
+
+// Strict same-tick ordering ensuring Bank Select precedes Program Change:
+// Stop -> NoteOff -> CC0 (Bank MSB) -> CC32 (Bank LSB) -> PC -> other CC -> PB -> CP -> NoteOn.
+constexpr int eventOrderPriority(const MidiMessage& msg) {
+    if (msg.type == MidiEventType::ControlChange) {
+        if (msg.data1 == 0)  return 2;  // Bank Select MSB (CC0)
+        if (msg.data1 == 32) return 3;  // Bank Select LSB (CC32)
+        return 5;
+    }
+    return eventOrderPriority(msg.type);
 }
 
 inline double ticksPerSecond(double bpm) {
-    const double safe_bpm = std::clamp(bpm, 20.0, 400.0);
+    const double finite_bpm = std::isfinite(bpm) ? bpm : 120.0;
+    const double safe_bpm = std::clamp(finite_bpm, 20.0, 400.0);
     return (safe_bpm / 60.0) * static_cast<double>(kPPQ);
 }
 

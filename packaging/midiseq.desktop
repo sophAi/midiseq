@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=midiseq
+GenericName=16-Channel ALSA MIDI Sequencer
+Comment=Pure 16-channel ALSA MIDI sequencer (Cakewalk PA9 x Tracker)
+Exec=/usr/bin/midiseq_gui
+Icon=midiseq
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Midi;Sequencer;Qt;
+Keywords=MIDI;Sequencer;ALSA;Tracker;Piano Roll;SYXG100;
+MimeType=application/x-midiseq-project;audio/midi;
+StartupWMClass=midiseq_gui

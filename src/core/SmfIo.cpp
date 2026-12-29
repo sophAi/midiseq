@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <vector>
 
@@ -28,11 +29,13 @@ void writeU32BE(std::vector<uint8_t>& out, uint32_t v) {
 }
 
 void writeVlq(std::vector<uint8_t>& out, uint32_t value) {
-    uint8_t buf[5];
+    // Clamp to SMF 1.0 28-bit maximum so we never emit illegal 5-byte VLQs.
+    value = std::min<uint32_t>(value, 0x0FFFFFFFu);
+    uint8_t buf[4];
     size_t count = 0;
     buf[count++] = static_cast<uint8_t>(value & 0x7F);
     value >>= 7;
-    while (value > 0) {
+    while (value > 0 && count < 4) {
         buf[count++] = static_cast<uint8_t>((value & 0x7F) | 0x80);
         value >>= 7;
     }
@@ -149,16 +152,33 @@ std::vector<uint8_t> SmfIo::exportSongToBytes(const Song& song) {
         trk.push_back(24);  // MIDI clocks per metronome click
         trk.push_back(8);   // 32nd notes per 24 clocks
 
-        // Tempo meta event
-        const double safe_bpm = std::clamp(song.bpm, 20.0, 400.0);
-        const uint32_t us_per_beat = static_cast<uint32_t>(std::llround(60'000'000.0 / safe_bpm));
-        writeVlq(trk, 0);
-        trk.push_back(0xFF);
-        trk.push_back(0x51);
-        trk.push_back(0x03);
-        trk.push_back(static_cast<uint8_t>((us_per_beat >> 16) & 0xFF));
-        trk.push_back(static_cast<uint8_t>((us_per_beat >> 8) & 0xFF));
-        trk.push_back(static_cast<uint8_t>(us_per_beat & 0xFF));
+        // Tempo meta event(s)
+        auto writeTempoMeta = [&](uint32_t delta, double bpm_val) {
+            const double safe_bpm = std::isfinite(bpm_val) ? std::clamp(bpm_val, 20.0, 400.0) : 120.0;
+            const uint32_t us_per_beat = static_cast<uint32_t>(std::llround(60'000'000.0 / safe_bpm));
+            writeVlq(trk, delta);
+            trk.push_back(0xFF);
+            trk.push_back(0x51);
+            trk.push_back(0x03);
+            trk.push_back(static_cast<uint8_t>((us_per_beat >> 16) & 0xFF));
+            trk.push_back(static_cast<uint8_t>((us_per_beat >> 8) & 0xFF));
+            trk.push_back(static_cast<uint8_t>(us_per_beat & 0xFF));
+        };
+        writeTempoMeta(0, song.effectiveBpmAtTick(0));
+        const auto compiled_tempos = song.compileTempoEvents();
+        if (!compiled_tempos.empty()) {
+            std::vector<TempoEvent> sorted_tempos = compiled_tempos;
+            std::stable_sort(sorted_tempos.begin(), sorted_tempos.end(),
+                             [](const TempoEvent& a, const TempoEvent& b) { return a.tick < b.tick; });
+            Tick prev_t = 0;
+            for (const auto& te : sorted_tempos) {
+                if (te.tick <= 0) continue;
+                const uint32_t delta = static_cast<uint32_t>(
+                    std::min<Tick>(te.tick - prev_t, 0x0FFFFFFFLL));
+                writeTempoMeta(delta, te.bpm);
+                prev_t = te.tick;
+            }
+        }
 
         // End of Track
         writeVlq(trk, 0);
@@ -174,7 +194,7 @@ std::vector<uint8_t> SmfIo::exportSongToBytes(const Song& song) {
         auto& evs = by_ch[ch];
         std::stable_sort(evs.begin(), evs.end(), [](const ScheduledEvent& a, const ScheduledEvent& b) {
             if (a.tick != b.tick) return a.tick < b.tick;
-            return eventOrderPriority(a.msg.type) < eventOrderPriority(b.msg.type);
+            return eventOrderPriority(a.msg) < eventOrderPriority(b.msg);
         });
 
         std::vector<uint8_t> trk;
@@ -184,7 +204,8 @@ std::vector<uint8_t> SmfIo::exportSongToBytes(const Song& song) {
         Tick prev_tick = 0;
         for (const auto& ev : evs) {
             const Tick cur = std::max<Tick>(prev_tick, ev.tick);
-            const uint32_t delta = static_cast<uint32_t>(cur - prev_tick);
+            const Tick raw_delta = cur - prev_tick;
+            const uint32_t delta = static_cast<uint32_t>(std::min<Tick>(raw_delta, 0x0FFFFFFFLL));
             prev_tick = cur;
 
             switch (ev.msg.type) {
@@ -288,17 +309,32 @@ bool SmfIo::importBytesToSong(const std::vector<uint8_t>& bytes,
         if (error_out) *error_out = "SMPTE time division is not supported";
         return false;
     }
-    pos = 8 + hdr_len;
+    if (hdr_len > bytes.size() - 8) {
+        if (error_out) *error_out = "Truncated SMF header chunk";
+        return false;
+    }
+    pos = size_t{8} + static_cast<size_t>(hdr_len);
 
+    static constexpr Tick kMaxImportTicks = static_cast<Tick>(kPPQ) * 4 * 10000;  // 10,000 bars cap
     double tempo_bpm = 120.0;
-    bool got_tempo = false;
+    std::vector<TempoEvent> imported_tempos;
     std::array<std::string, kNumChannels> track_names{};
     std::array<std::vector<NoteEvent>, kNumChannels> ch_notes{};
     std::array<std::vector<CCEvent>, kNumChannels> ch_ccs{};
+    std::array<std::vector<PitchBendEvent>, kNumChannels> ch_pbs{};
+    std::array<std::vector<BankProgramEvent>, kNumChannels> ch_bpcs{};
     Tick max_tick = 0;
 
     auto scaleTick = [division](Tick raw_tick) -> Tick {
-        return (raw_tick * static_cast<Tick>(kPPQ)) / static_cast<Tick>(division);
+        if (raw_tick <= 0) return 0;
+        const Tick div = static_cast<Tick>(division);
+        const Tick max_raw =
+            (kMaxImportTicks * div + (div / 2) + static_cast<Tick>(kPPQ) - 1) / static_cast<Tick>(kPPQ);
+        if (raw_tick > max_raw) {
+            return -1;
+        }
+        const Tick scaled = (raw_tick * static_cast<Tick>(kPPQ) + (div / 2)) / div;
+        return (scaled > kMaxImportTicks) ? -1 : scaled;
     };
 
     struct OpenNote {
@@ -306,23 +342,40 @@ bool SmfIo::importBytesToSong(const std::vector<uint8_t>& bytes,
         uint8_t velocity = 100;
     };
 
-    for (uint16_t t_idx = 0; t_idx < num_tracks; ++t_idx) {
-        if (pos + 8 > bytes.size() ||
-            bytes[pos] != 'M' || bytes[pos + 1] != 'T' || bytes[pos + 2] != 'r' || bytes[pos + 3] != 'k') {
+    for (uint16_t t_idx = 0; t_idx < num_tracks;) {
+        if (pos + 8 > bytes.size()) {
             if (error_out) *error_out = "Missing MTrk chunk";
             return false;
         }
+        const bool is_mtrk = (bytes[pos] == 'M' && bytes[pos + 1] == 'T' &&
+                              bytes[pos + 2] == 'r' && bytes[pos + 3] == 'k');
         pos += 4;
         uint32_t trk_len = 0;
-        if (!readU32BE(bytes, pos, trk_len) || pos + trk_len > bytes.size()) {
-            if (error_out) *error_out = "Truncated MTrk chunk";
+        if (!readU32BE(bytes, pos, trk_len) || static_cast<size_t>(trk_len) > bytes.size() - pos) {
+            if (error_out) *error_out = "Truncated SMF chunk";
             return false;
         }
-        const size_t trk_end = pos + trk_len;
+        const size_t trk_end = pos + static_cast<size_t>(trk_len);
+        if (!is_mtrk) {
+            // Skip unknown non-MTrk chunks per SMF 1.0 spec.
+            pos = trk_end;
+            continue;
+        }
+        ++t_idx;
         Tick raw_tick = 0;
+        Tick track_max_tick = 0;
         uint8_t running_status = 0;
         std::string cur_track_name;
         int first_channel_seen = -1;
+        struct PendingBank {
+            bool has_msb = false;
+            Tick msb_tick = 0;
+            uint8_t msb = 0;
+            bool has_lsb = false;
+            Tick lsb_tick = 0;
+            uint8_t lsb = 0;
+        };
+        std::array<PendingBank, kNumChannels> pending_bank{};
         std::array<std::array<std::deque<OpenNote>, kNumNotes>, kNumChannels> open{};
 
         while (pos < trk_end) {
@@ -333,6 +386,11 @@ bool SmfIo::importBytesToSong(const std::vector<uint8_t>& bytes,
             }
             raw_tick += static_cast<Tick>(delta);
             const Tick scaled = scaleTick(raw_tick);
+            if (scaled < 0) {
+                if (error_out) *error_out = "SMF file exceeds maximum supported length (10,000 bars)";
+                return false;
+            }
+            if (scaled > track_max_tick) track_max_tick = scaled;
             if (scaled > max_tick) max_tick = scaled;
 
             if (pos >= trk_end) break;
@@ -341,6 +399,9 @@ bool SmfIo::importBytesToSong(const std::vector<uint8_t>& bytes,
                 ++pos;
                 if (status < 0xF0) {
                     running_status = status;
+                } else if (status < 0xF8) {
+                    // Per SMF 1.0, Meta/SysEx/Common system events clear running status.
+                    running_status = 0;
                 }
             } else {
                 if (running_status == 0) {
@@ -359,13 +420,16 @@ bool SmfIo::importBytesToSong(const std::vector<uint8_t>& bytes,
                     if (error_out) *error_out = "Truncated meta event";
                     return false;
                 }
-                if (meta_type == 0x51 && meta_len == 3 && !got_tempo) {
+                if (meta_type == 0x51 && meta_len == 3) {
                     const uint32_t us = (static_cast<uint32_t>(bytes[pos]) << 16) |
                                         (static_cast<uint32_t>(bytes[pos + 1]) << 8) |
                                         static_cast<uint32_t>(bytes[pos + 2]);
                     if (us > 0) {
-                        tempo_bpm = std::clamp(60'000'000.0 / static_cast<double>(us), 20.0, 400.0);
-                        got_tempo = true;
+                        const double b = std::clamp(60'000'000.0 / static_cast<double>(us), 20.0, 400.0);
+                        imported_tempos.push_back({scaled, b});
+                        if (imported_tempos.size() == 1) {
+                            tempo_bpm = b;
+                        }
                     }
                 } else if (meta_type == 0x03 && cur_track_name.empty()) {
                     cur_track_name.assign(reinterpret_cast<const char*>(&bytes[pos]), meta_len);
@@ -379,11 +443,29 @@ bool SmfIo::importBytesToSong(const std::vector<uint8_t>& bytes,
 
             if (status == 0xF0 || status == 0xF7) {
                 uint32_t syx_len = 0;
-                if (!readVlq(bytes, pos, trk_end, syx_len) || pos + syx_len > trk_end) {
+                if (!readVlq(bytes, pos, trk_end, syx_len) || static_cast<size_t>(syx_len) > trk_end - pos) {
                     if (error_out) *error_out = "Truncated SysEx event";
                     return false;
                 }
                 pos += syx_len;
+                continue;
+            }
+
+            if (status >= 0xF1) {
+                // System common/realtime status bytes are invalid in SMF; skip known payloads or reject.
+                if (status == 0xF1 || status == 0xF3) {
+                    if (pos >= trk_end) {
+                        if (error_out) *error_out = "Truncated system common event";
+                        return false;
+                    }
+                    ++pos;
+                } else if (status == 0xF2) {
+                    if (pos + 2 > trk_end) {
+                        if (error_out) *error_out = "Truncated song position event";
+                        return false;
+                    }
+                    pos += 2;
+                }
                 continue;
             }
 
@@ -392,7 +474,10 @@ bool SmfIo::importBytesToSong(const std::vector<uint8_t>& bytes,
             if (first_channel_seen < 0) first_channel_seen = ch;
 
             auto needByte = [&](uint8_t& b) -> bool {
-                if (pos >= trk_end) return false;
+                if (pos >= trk_end) {
+                    if (error_out) *error_out = "Truncated MIDI channel event";
+                    return false;
+                }
                 b = bytes[pos++];
                 return true;
             };
@@ -422,29 +507,72 @@ bool SmfIo::importBytesToSong(const std::vector<uint8_t>& bytes,
                 if (!needByte(cc_num) || !needByte(cc_val)) return false;
                 cc_num &= 0x7F;
                 cc_val &= 0x7F;
-                ch_ccs[ch].push_back({scaled, ch, cc_num, cc_val});
+                if (cc_num == 0) {
+                    if (pending_bank[ch].has_msb) {
+                        ch_ccs[ch].push_back({pending_bank[ch].msb_tick, ch, 0, pending_bank[ch].msb});
+                    }
+                    pending_bank[ch].has_msb = true;
+                    pending_bank[ch].msb_tick = scaled;
+                    pending_bank[ch].msb = cc_val;
+                } else if (cc_num == 32) {
+                    if (pending_bank[ch].has_lsb) {
+                        ch_ccs[ch].push_back({pending_bank[ch].lsb_tick, ch, 32, pending_bank[ch].lsb});
+                    }
+                    pending_bank[ch].has_lsb = true;
+                    pending_bank[ch].lsb_tick = scaled;
+                    pending_bank[ch].lsb = cc_val;
+                } else {
+                    ch_ccs[ch].push_back({scaled, ch, cc_num, cc_val});
+                }
             } else if (kind == 0xC0) {
                 uint8_t pgm = 0;
                 if (!needByte(pgm)) return false;
-                // Program Changes are intentionally not imported into TrackConfig
-                // so external synth (syxg100-standalone) retains full voice ownership.
+                pgm &= 0x7F;
+                int16_t msb = -1;
+                int16_t lsb = -1;
+                if (pending_bank[ch].has_msb) {
+                    if (scaled - pending_bank[ch].msb_tick <= 16) {
+                        msb = static_cast<int16_t>(pending_bank[ch].msb);
+                    } else {
+                        ch_ccs[ch].push_back({pending_bank[ch].msb_tick, ch, 0, pending_bank[ch].msb});
+                    }
+                    pending_bank[ch].has_msb = false;
+                }
+                if (pending_bank[ch].has_lsb) {
+                    if (scaled - pending_bank[ch].lsb_tick <= 16) {
+                        lsb = static_cast<int16_t>(pending_bank[ch].lsb);
+                    } else {
+                        ch_ccs[ch].push_back({pending_bank[ch].lsb_tick, ch, 32, pending_bank[ch].lsb});
+                    }
+                    pending_bank[ch].has_lsb = false;
+                }
+                ch_bpcs[ch].push_back({scaled, ch, msb, lsb, pgm});
             } else if (kind == 0xD0) {
                 uint8_t d1 = 0;
                 if (!needByte(d1)) return false;
             } else if (kind == 0xE0) {
                 uint8_t d1 = 0, d2 = 0;
                 if (!needByte(d1) || !needByte(d2)) return false;
+                const int raw14 = ((static_cast<int>(d2 & 0x7F) << 7) | static_cast<int>(d1 & 0x7F)) - 8192;
+                const int16_t pb_val = static_cast<int16_t>(std::clamp(raw14, -8192, 8191));
+                ch_pbs[ch].push_back({scaled, ch, pb_val});
             }
         }
 
-        // Close any still-open notes on this track.
+        // Close any still-open notes and flush unconsumed bank-select CCs on this track.
         for (uint8_t ch = 0; ch < kNumChannels; ++ch) {
+            if (pending_bank[ch].has_msb) {
+                ch_ccs[ch].push_back({pending_bank[ch].msb_tick, ch, 0, pending_bank[ch].msb});
+            }
+            if (pending_bank[ch].has_lsb) {
+                ch_ccs[ch].push_back({pending_bank[ch].lsb_tick, ch, 32, pending_bank[ch].lsb});
+            }
             for (uint8_t p = 0; p < kNumNotes; ++p) {
                 auto& q = open[ch][p];
                 while (!q.empty()) {
                     const OpenNote on = q.front();
                     q.pop_front();
-                    const Tick dur = std::max<Tick>(1, max_tick - on.start_tick);
+                    const Tick dur = std::max<Tick>(1, track_max_tick - on.start_tick);
                     ch_notes[ch].push_back({0, on.start_tick, dur, ch, p, on.velocity, 0});
                 }
             }
@@ -460,6 +588,16 @@ bool SmfIo::importBytesToSong(const std::vector<uint8_t>& bytes,
 
     Song song;
     song.bpm = tempo_bpm;
+    if (!imported_tempos.empty()) {
+        std::stable_sort(imported_tempos.begin(), imported_tempos.end(),
+                         [](const TempoEvent& a, const TempoEvent& b) { return a.tick < b.tick; });
+        song.bpm = imported_tempos.front().bpm;
+        if (imported_tempos.size() > 1 || imported_tempos.front().tick > 0) {
+            for (const auto& te : imported_tempos) {
+                song.setTempoEvent(te.tick, te.bpm);
+            }
+        }
+    }
     song.root_key = 0;
     song.scale = ScaleType::Major;
 
@@ -476,48 +614,84 @@ bool SmfIo::importBytesToSong(const std::vector<uint8_t>& bytes,
                               : (total_bars * kBarTicks);
     const size_t num_steps = static_cast<size_t>((total_bars * kBarTicks + step_len - 1) / step_len);
 
+    // Pre-bucket all events into O(N) per-step slices (eliminates O(num_steps * N) scans).
+    struct StepSlice {
+        std::vector<NoteEvent> notes;
+        std::vector<CCEvent> ccs;
+        std::vector<PitchBendEvent> pbs;
+        std::vector<BankProgramEvent> bpcs;
+        bool any() const noexcept {
+            return !notes.empty() || !ccs.empty() || !pbs.empty() || !bpcs.empty();
+        }
+    };
+    std::array<std::vector<StepSlice>, kNumChannels> buckets{};
+    for (uint8_t ch = 0; ch < kNumChannels; ++ch) {
+        buckets[ch].resize(num_steps);
+        for (const auto& n : ch_notes[ch]) {
+            const size_t s = static_cast<size_t>(std::max<Tick>(0, n.start_tick) / step_len);
+            if (s >= num_steps) continue;
+            NoteEvent local = n;
+            local.start_tick -= static_cast<Tick>(s) * step_len;
+            if (local.start_tick + local.duration_tick > step_len) {
+                local.duration_tick = std::max<Tick>(1, step_len - local.start_tick);
+            }
+            buckets[ch][s].notes.push_back(local);
+        }
+        for (const auto& cc : ch_ccs[ch]) {
+            const size_t s = static_cast<size_t>(std::max<Tick>(0, cc.tick) / step_len);
+            if (s >= num_steps) continue;
+            CCEvent local = cc;
+            local.tick -= static_cast<Tick>(s) * step_len;
+            buckets[ch][s].ccs.push_back(local);
+        }
+        for (const auto& pb : ch_pbs[ch]) {
+            const size_t s = static_cast<size_t>(std::max<Tick>(0, pb.tick) / step_len);
+            if (s >= num_steps) continue;
+            PitchBendEvent local = pb;
+            local.tick -= static_cast<Tick>(s) * step_len;
+            buckets[ch][s].pbs.push_back(local);
+        }
+        for (const auto& bpc : ch_bpcs[ch]) {
+            const size_t s = static_cast<size_t>(std::max<Tick>(0, bpc.tick) / step_len);
+            if (s >= num_steps) continue;
+            BankProgramEvent local = bpc;
+            local.tick -= static_cast<Tick>(s) * step_len;
+            buckets[ch][s].bpcs.push_back(local);
+        }
+    }
+
     for (size_t s = 0; s < num_steps; ++s) {
-        const Tick step_start = static_cast<Tick>(s) * step_len;
-        const Tick step_end = step_start + step_len;
         const size_t idx = song.addStep(step_len, "Part " + std::to_string(s + 1));
 
         for (uint8_t ch = 0; ch < kNumChannels; ++ch) {
-            bool any = false;
-            std::vector<NoteEvent> slice_notes;
-            for (const auto& n : ch_notes[ch]) {
-                if (n.start_tick >= step_start && n.start_tick < step_end) {
-                    NoteEvent local = n;
-                    local.start_tick -= step_start;
-                    if (local.start_tick + local.duration_tick > step_len) {
-                        local.duration_tick = std::max<Tick>(1, step_len - local.start_tick);
-                    }
-                    slice_notes.push_back(local);
-                    any = true;
-                }
-            }
-            std::vector<CCEvent> slice_ccs;
-            for (const auto& cc : ch_ccs[ch]) {
-                if (cc.tick >= step_start && cc.tick < step_end) {
-                    CCEvent local = cc;
-                    local.tick -= step_start;
-                    slice_ccs.push_back(local);
-                    any = true;
-                }
-            }
-            if (!any) {
+            auto& sl = buckets[ch][s];
+            if (!sl.any()) {
                 continue;
             }
+            std::stable_sort(sl.ccs.begin(), sl.ccs.end(), [](const CCEvent& a, const CCEvent& b) {
+                if (a.tick != b.tick) return a.tick < b.tick;
+                return a.cc_number < b.cc_number;
+            });
+            std::stable_sort(sl.pbs.begin(), sl.pbs.end(), [](const PitchBendEvent& a, const PitchBendEvent& b) {
+                return a.tick < b.tick;
+            });
+            std::stable_sort(sl.bpcs.begin(), sl.bpcs.end(), [](const BankProgramEvent& a, const BankProgramEvent& b) {
+                return a.tick < b.tick;
+            });
             const std::string bid = makeBlockId(ch, s);
             auto& blk = song.createBlock(bid, song.tracks[ch].name, ch, step_len, 4);
-            for (const auto& n : slice_notes) {
+            for (const auto& n : sl.notes) {
                 blk.addNote(n.start_tick, n.duration_tick, n.pitch, n.velocity, n.off_velocity, ch);
             }
             blk.sortNotes();
-            blk.ccEventsMutable() = std::move(slice_ccs);
+            blk.ccEventsMutable() = std::move(sl.ccs);
+            blk.pitchBendEventsMutable() = std::move(sl.pbs);
+            blk.bankProgramEventsMutable() = std::move(sl.bpcs);
             song.setCell(idx, ch, bid);
         }
     }
 
+    song.syncClipsFromSteps();
     out_song = std::move(song);
     return true;
 }
@@ -526,19 +700,24 @@ bool SmfIo::importFileToSong(const std::string& path,
                              Song& out_song,
                              const SmfImportOptions& opts,
                              std::string* error_out) {
-    std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
+    static constexpr uintmax_t kMaxSmfFileBytes = 64u * 1024u * 1024u;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
+        if (error_out) *error_out = "MIDI path is not a regular file: " + path;
+        return false;
+    }
+    const uintmax_t fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize == 0 || fsize > kMaxSmfFileBytes) {
+        if (error_out) *error_out = "MIDI file is empty or exceeds size limit: " + path;
+        return false;
+    }
+    std::ifstream ifs(path, std::ios::in | std::ios::binary);
     if (!ifs.is_open()) {
         if (error_out) *error_out = "Failed to open MIDI file for reading: " + path;
         return false;
     }
-    const std::streamsize sz = ifs.tellg();
-    if (sz <= 0) {
-        if (error_out) *error_out = "MIDI file is empty: " + path;
-        return false;
-    }
-    ifs.seekg(0, std::ios::beg);
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) {
+    std::vector<uint8_t> buf(static_cast<size_t>(fsize));
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(fsize))) {
         if (error_out) *error_out = "Failed reading MIDI file: " + path;
         return false;
     }

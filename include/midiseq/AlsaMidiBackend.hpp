@@ -3,6 +3,7 @@
 #include "midiseq/Types.hpp"
 
 #include <functional>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,6 +26,11 @@ public:
         return false;
     }
     virtual void drainOutput() = 0;
+    // Returns 0 when completely drained, >0 if bytes remain, <0 on ALSA error (e.g. -EAGAIN).
+    virtual int drainOutputStatus() {
+        drainOutput();
+        return 0;
+    }
     virtual bool pollInput(MidiMessage& out_msg) = 0;
 };
 
@@ -50,7 +56,10 @@ public:
 
     bool open(const std::string& client_name, std::string* error_out = nullptr);
     void close() noexcept;
-    bool isOpen() const noexcept { return seq_ != nullptr; }
+    bool isOpen() const noexcept {
+        std::lock_guard<std::mutex> lock(seq_mutex_);
+        return seq_ != nullptr;
+    }
 
     int clientId() const noexcept { return client_id_; }
     int outputPortId() const noexcept { return out_port_; }
@@ -75,9 +84,13 @@ public:
 
     bool isOutputConnected(int client_id, int port_id) const;
     bool isInputConnected(int client_id, int port_id) const;
-    std::vector<std::pair<int, int>> connectedOutputs() const { return connected_outputs_; }
-    std::vector<std::pair<int, int>> connectedInputs() const { return connected_inputs_; }
+    std::vector<std::pair<int, int>> connectedOutputs() const;
+    std::vector<std::pair<int, int>> connectedInputs() const;
 
+    static bool findPortByName(const std::vector<AlsaPortInfo>& ports,
+                               const std::string& client_name,
+                               const std::string& port_name,
+                               AlsaPortInfo& out_info);
     static bool parsePortAddress(const std::string& addr, int& client_id, int& port_id);
 
     bool sendDirect(const MidiMessage& msg, bool drain = true) override;
@@ -89,11 +102,13 @@ public:
                         std::function<void(size_t sent, size_t total)> progress_cb = nullptr,
                         std::string* error_out = nullptr);
     void drainOutput() override;
+    int drainOutputStatus() override;
     bool pollInput(MidiMessage& out_msg) override;
 
 private:
     std::vector<AlsaPortInfo> enumeratePorts(unsigned int required_caps) const;
 
+    mutable std::mutex seq_mutex_;
     snd_seq_t* seq_ = nullptr;
     int client_id_ = -1;
     int out_port_ = -1;

@@ -12,6 +12,7 @@
 #include "midiseq/Types.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <iomanip>
@@ -107,10 +108,11 @@ int main(int argc, char* argv[]) {
     bool list_only = false;
     bool dump_tracker = false;
     bool send_clock = true;
-    bool midi_thru = false;
+    bool midi_thru = true;
     bool live_chord = false;
     bool live_arp = false;
     double bpm = 120.0;
+    bool bpm_override = false;
     double duration_sec = 0.0;
     std::string connect_out;
     std::string connect_in;
@@ -132,6 +134,8 @@ int main(int argc, char* argv[]) {
             send_clock = false;
         } else if (arg == "--thru") {
             midi_thru = true;
+        } else if (arg == "--no-thru") {
+            midi_thru = false;
         } else if (arg == "--live-chord") {
             live_chord = true;
         } else if (arg == "--live-arp") {
@@ -141,7 +145,13 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--in" && i + 1 < argc) {
             connect_in = argv[++i];
         } else if (arg == "--bpm" && i + 1 < argc) {
-            bpm = std::strtod(argv[++i], nullptr);
+            const double parsed = std::strtod(argv[++i], nullptr);
+            if (!std::isfinite(parsed)) {
+                std::cerr << "Invalid --bpm value (must be finite number)\n";
+                return 1;
+            }
+            bpm = parsed;
+            bpm_override = true;
         } else if (arg == "--duration" && i + 1 < argc) {
             duration_sec = std::strtod(argv[++i], nullptr);
         } else if (arg == "--load" && i + 1 < argc) {
@@ -301,10 +311,15 @@ int main(int argc, char* argv[]) {
     }
 
     midiseq::SequencerEngine engine(backend);
-    engine.setBpm(song.bpm);
+    engine.setBpm(bpm_override ? bpm : song.bpm);
     engine.setSongKeyScale(song.root_key, song.scale);
     engine.setSendMidiClock(send_clock);
     engine.setMidiThru(midi_thru);
+    for (int ch = 0; ch < midiseq::kNumChannels; ++ch) {
+        engine.setChannelMute(static_cast<uint8_t>(ch), song.tracks[static_cast<size_t>(ch)].mute);
+        engine.setChannelSolo(static_cast<uint8_t>(ch), song.tracks[static_cast<size_t>(ch)].solo);
+    }
+    engine.setLoopRange(song.loop_range_enabled, song.loop_start_tick, song.loop_end_tick);
     engine.setSequence(song.compileToSequence(true));
 
     if (live_chord || live_arp) {

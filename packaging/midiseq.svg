@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect x="2" y="2" width="60" height="60" rx="12" fill="#181c22" stroke="#3c4654" stroke-width="2"/>
+  <!-- Subtle piano roll grid -->
+  <g stroke="#2a303a" stroke-width="1">
+    <line x1="16" y1="12" x2="16" y2="52"/>
+    <line x1="27" y1="12" x2="27" y2="52"/>
+    <line x1="38" y1="12" x2="38" y2="52"/>
+    <line x1="49" y1="12" x2="49" y2="52"/>
+    <line x1="8" y1="20" x2="56" y2="20"/>
+    <line x1="8" y1="28" x2="56" y2="28"/>
+    <line x1="8" y1="36" x2="56" y2="36"/>
+    <line x1="8" y1="44" x2="56" y2="44"/>
+  </g>
+  <!-- Left mini piano keys -->
+  <rect x="7" y="13" width="6" height="6" rx="1" fill="#e6ebf0"/>
+  <rect x="7" y="21" width="6" height="6" rx="1" fill="#323842"/>
+  <rect x="7" y="29" width="6" height="6" rx="1" fill="#e6ebf0"/>
+  <rect x="7" y="37" width="6" height="6" rx="1" fill="#323842"/>
+  <rect x="7" y="45" width="6" height="6" rx="1" fill="#e6ebf0"/>
+  <!-- Piano roll note bars -->
+  <rect x="16" y="14" width="14" height="5" rx="2" fill="#4fc3f7"/>
+  <rect x="33" y="22" width="10" height="5" rx="2" fill="#40d4a8"/>
+  <rect x="22" y="30" width="16" height="5" rx="2" fill="#ffc107"/>
+  <rect x="42" y="38" width="12" height="5" rx="2" fill="#4fc3f7"/>
+  <rect x="16" y="46" width="22" height="5" rx="2" fill="#40d4a8"/>
+  <!-- Playhead -->
+  <line x1="30" y1="10" x2="30" y2="54" stroke="#ff5252" stroke-width="2" stroke-linecap="round"/>
+  <!-- Mini MIDI DIN indicator badge -->
+  <circle cx="51" cy="14" r="6" fill="#232830" stroke="#4fc3f7" stroke-width="1.5"/>
+  <circle cx="48.8" cy="14.5" r="0.9" fill="#e6ebf0"/>
+  <circle cx="51" cy="12" r="0.9" fill="#e6ebf0"/>
+  <circle cx="53.2" cy="14.5" r="0.9" fill="#e6ebf0"/>
+</svg>

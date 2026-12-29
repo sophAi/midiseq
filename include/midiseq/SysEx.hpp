@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -60,7 +61,9 @@ inline bool parseSysExHex(const std::string& hex,
         if (tok.size() >= 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
             tok = tok.substr(2);
         }
-        if (tok.empty() || tok.size() > 2) {
+        if (tok.empty() || tok.size() > 2 ||
+            !std::isxdigit(static_cast<unsigned char>(tok[0])) ||
+            (tok.size() == 2 && !std::isxdigit(static_cast<unsigned char>(tok[1])))) {
             if (error_out) {
                 *error_out = "Invalid hex byte token: " + tok;
             }
@@ -79,12 +82,21 @@ inline bool parseSysExHex(const std::string& hex,
         out.push_back(static_cast<uint8_t>(val));
     }
 
-    if (out.size() < 2 || out.front() != 0xF0 || out.back() != 0xF7) {
+    if (out.size() < 3 || out.front() != 0xF0 || out.back() != 0xF7) {
         if (error_out) {
-            *error_out = "SysEx message must start with F0 and end with F7";
+            *error_out = "SysEx message must start with F0, end with F7, and contain at least 3 bytes";
         }
         out.clear();
         return false;
+    }
+    for (size_t k = 1; k + 1 < out.size(); ++k) {
+        if (out[k] > 0x7F) {
+            if (error_out) {
+                *error_out = "SysEx payload byte must be 7-bit (00..7F)";
+            }
+            out.clear();
+            return false;
+        }
     }
     return true;
 }
@@ -115,19 +127,49 @@ inline bool parseSyxBytes(const std::vector<uint8_t>& raw,
     std::vector<uint8_t> current;
     for (uint8_t b : raw) {
         if (b == 0xF0) {
+            if (in_syx) {
+                if (error_out) {
+                    *error_out = "Nested/unterminated F0 encountered inside SysEx packet";
+                }
+                out_packets.clear();
+                return false;
+            }
             current.clear();
             current.push_back(b);
             in_syx = true;
         } else if (in_syx) {
-            current.push_back(b);
             if (b == 0xF7) {
-                if (current.size() >= 2) {
-                    out_packets.push_back(std::move(current));
+                current.push_back(b);
+                if (current.size() < 3) {
+                    if (error_out) {
+                        *error_out = "SysEx packet too short (< 3 bytes)";
+                    }
+                    out_packets.clear();
+                    return false;
                 }
+                out_packets.push_back(std::move(current));
                 current.clear();
                 in_syx = false;
+            } else if (b >= 0xF8) {
+                // Ignore interleaved MIDI realtime bytes per spec.
+                continue;
+            } else if (b >= 0x80) {
+                if (error_out) {
+                    *error_out = "Illegal status byte inside SysEx payload";
+                }
+                out_packets.clear();
+                return false;
+            } else {
+                current.push_back(b);
             }
         }
+    }
+    if (in_syx) {
+        if (error_out) {
+            *error_out = "Unterminated SysEx packet at EOF (missing F7)";
+        }
+        out_packets.clear();
+        return false;
     }
     if (out_packets.empty()) {
         if (error_out) {
@@ -141,23 +183,30 @@ inline bool parseSyxBytes(const std::vector<uint8_t>& raw,
 inline bool loadSyxFile(const std::string& path,
                         std::vector<std::vector<uint8_t>>& out_packets,
                         std::string* error_out = nullptr) {
-    std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
+    static constexpr uintmax_t kMaxSyxFileBytes = 16u * 1024u * 1024u;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
+        if (error_out) {
+            *error_out = ".syx path is not a regular file: " + path;
+        }
+        return false;
+    }
+    const uintmax_t fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize == 0 || fsize > kMaxSyxFileBytes) {
+        if (error_out) {
+            *error_out = ".syx file is empty or exceeds size limit: " + path;
+        }
+        return false;
+    }
+    std::ifstream ifs(path, std::ios::in | std::ios::binary);
     if (!ifs.is_open()) {
         if (error_out) {
             *error_out = "Failed to open .syx file: " + path;
         }
         return false;
     }
-    const std::streamsize sz = ifs.tellg();
-    if (sz <= 0) {
-        if (error_out) {
-            *error_out = ".syx file is empty: " + path;
-        }
-        return false;
-    }
-    ifs.seekg(0, std::ios::beg);
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) {
+    std::vector<uint8_t> buf(static_cast<size_t>(fsize));
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(fsize))) {
         if (error_out) {
             *error_out = "Failed reading .syx file: " + path;
         }
@@ -169,6 +218,28 @@ inline bool loadSyxFile(const std::string& path,
 inline bool saveSyxFile(const std::string& path,
                         const std::vector<std::vector<uint8_t>>& packets,
                         std::string* error_out = nullptr) {
+    if (packets.empty()) {
+        if (error_out) {
+            *error_out = "No SysEx packets to save";
+        }
+        return false;
+    }
+    for (const auto& pkt : packets) {
+        if (pkt.size() < 3 || pkt.front() != 0xF0 || pkt.back() != 0xF7) {
+            if (error_out) {
+                *error_out = "Invalid SysEx packet (expected F0..F7, >= 3 bytes)";
+            }
+            return false;
+        }
+        for (size_t k = 1; k + 1 < pkt.size(); ++k) {
+            if (pkt[k] > 0x7F) {
+                if (error_out) {
+                    *error_out = "Invalid SysEx payload byte (> 7F)";
+                }
+                return false;
+            }
+        }
+    }
     std::ofstream ofs(path, std::ios::out | std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) {
         if (error_out) {
@@ -177,9 +248,7 @@ inline bool saveSyxFile(const std::string& path,
         return false;
     }
     for (const auto& pkt : packets) {
-        if (pkt.size() >= 2 && pkt.front() == 0xF0 && pkt.back() == 0xF7) {
-            ofs.write(reinterpret_cast<const char*>(pkt.data()), static_cast<std::streamsize>(pkt.size()));
-        }
+        ofs.write(reinterpret_cast<const char*>(pkt.data()), static_cast<std::streamsize>(pkt.size()));
     }
     if (!ofs.good()) {
         if (error_out) {

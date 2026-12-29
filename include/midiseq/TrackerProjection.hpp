@@ -34,8 +34,8 @@ struct TrackerRow {
 struct TrackerGrid {
     int lpb = 4;
     Tick ticks_per_row = kPPQ / 4;
-    int num_rows = 16;
-    int num_columns = 1;
+    int num_rows = 0;
+    int num_columns = 0;
     std::vector<TrackerRow> rows;
 };
 

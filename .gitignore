@@ -1,5 +1,7 @@
 build/
 build-*/
+dist/
+*.deb
 .cache/
 *.user
 compile_commands.json

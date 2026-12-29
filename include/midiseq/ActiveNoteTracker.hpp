@@ -52,6 +52,7 @@ public:
         for (uint8_t ch = 0; ch < kNumChannels; ++ch) {
             emit_fn(MidiMessage::cc(ch, 64, 0));   // Sustain Pedal off
             emit_fn(MidiMessage::cc(ch, 123, 0));  // All Notes Off
+            emit_fn(MidiMessage::pitchBend(ch, 0)); // Pitch Bend center reset
         }
     }
 

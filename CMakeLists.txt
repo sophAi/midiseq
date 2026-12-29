@@ -7,6 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(MIDISEQ_BUILD_GUI "Build Qt6 Widgets GUI application if Qt6Widgets is available" ON)
 
+include(GNUInstallDirs)
+
 find_package(ALSA REQUIRED)
 find_package(Threads REQUIRED)
 
@@ -16,11 +18,13 @@ find_package(Threads REQUIRED)
 add_library(midiseq_core STATIC
     src/core/ActiveNoteTracker.cpp
     src/core/AlsaMidiBackend.cpp
+    src/core/AudioMetronome.cpp
     src/core/SequencerEngine.cpp
     src/core/MidiProcessor.cpp
     src/core/MidiBlock.cpp
     src/core/TrackerProjection.cpp
     src/core/Song.cpp
+    src/core/AsyncSongCompiler.cpp
     src/core/DemoSong.cpp
     src/core/ProjectSerializer.cpp
     src/core/SmfIo.cpp
@@ -134,14 +138,32 @@ if(MIDISEQ_BUILD_GUI)
     find_package(Qt6 6.2 COMPONENTS Widgets QUIET)
     if(Qt6_FOUND)
         add_library(midiseq_gui_lib STATIC
+            src/gui/EventListWidget.cpp
+            src/gui/EventListWidget.hpp
+            src/gui/GlobalAutomationWidget.cpp
+            src/gui/GlobalAutomationWidget.hpp
             src/gui/MainWindow.cpp
             src/gui/MainWindow.hpp
             src/gui/MidiPortsDialog.cpp
             src/gui/MidiPortsDialog.hpp
-            src/gui/TrackMatrixWidget.cpp
-            src/gui/TrackMatrixWidget.hpp
-            src/gui/BlockInspectorWidget.cpp
-            src/gui/BlockInspectorWidget.hpp
+            src/gui/SettingsWidget.cpp
+            src/gui/SettingsWidget.hpp
+            src/gui/SongOverviewWidget.cpp
+            src/gui/SongOverviewWidget.hpp
+            src/gui/TooltipManager.cpp
+            src/gui/TooltipManager.hpp
+            src/gui/TrackTimelineWidget.cpp
+            src/gui/TrackTimelineWidget.hpp
+            src/gui/UiThemeManager.cpp
+            src/gui/UiThemeManager.hpp
+            src/gui/BlockCcMatrixDialog.cpp
+            src/gui/BlockCcMatrixDialog.hpp
+            src/gui/BlockStudioWidget.cpp
+            src/gui/BlockStudioWidget.hpp
+            src/gui/ParamCcBindingUi.cpp
+            src/gui/ParamCcBindingUi.hpp
+            src/gui/ProcessorEditorDialog.cpp
+            src/gui/ProcessorEditorDialog.hpp
             src/gui/PianoRollWidget.cpp
             src/gui/PianoRollWidget.hpp
             src/gui/TrackerEditorWidget.cpp
@@ -215,8 +237,36 @@ if(MIDISEQ_BUILD_GUI)
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
         )
 
+        install(TARGETS midiseq_gui
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        )
+
         message(STATUS "Qt6Widgets ${Qt6_VERSION} found: midiseq_gui and midiseq_gui_tests enabled.")
     else()
         message(STATUS "Qt6Widgets (>= 6.2) not found: skipping midiseq_gui. Install with: sudo apt install qt6-base-dev")
     endif()
 endif()
+
+# ---------------------------------------------------------------------------
+# Install Rules (used by build_deb.sh / CMake install)
+# ---------------------------------------------------------------------------
+install(TARGETS midiseq_cli
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/packaging/midiseq.desktop
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/applications
+)
+
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/packaging/midiseq.svg
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps
+)
+
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/packaging/midiseq-mime.xml
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/mime/packages
+    RENAME midiseq.xml
+)
+
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/README.md
+    DESTINATION ${CMAKE_INSTALL_DOCDIR}
+)
