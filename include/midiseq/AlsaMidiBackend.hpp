@@ -1,7 +1,9 @@
 #pragma once
 
+#include "midiseq/PiMutex.hpp"
 #include "midiseq/Types.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -13,8 +15,15 @@ typedef struct _snd_seq snd_seq_t;
 
 namespace midiseq {
 
-inline constexpr const char* kDefaultSyxgClientName = "SYXG100-Hybrid";
-inline constexpr const char* kDefaultSyxgPortName = "MIDI In";
+inline constexpr const char* kDefaultSynthClientName = "HybridSynths";
+inline constexpr const char* kDefaultSynthPortName = "MIDI In";
+
+enum class SysExSendResult : uint8_t {
+    Sent,
+    DrainPending,
+    WouldBlock,
+    Error,
+};
 
 class IMidiBackend {
 public:
@@ -57,8 +66,11 @@ public:
     bool open(const std::string& client_name, std::string* error_out = nullptr);
     void close() noexcept;
     bool isOpen() const noexcept {
-        std::lock_guard<std::mutex> lock(seq_mutex_);
+        std::lock_guard<PiMutex> lock(seq_mutex_);
         return seq_ != nullptr;
+    }
+    bool seqMutexPriorityInheritanceEnabled() const noexcept {
+        return seq_mutex_.piEnabled();
     }
 
     int clientId() const noexcept { return client_id_; }
@@ -78,6 +90,12 @@ public:
                               std::string* error_out = nullptr);
 
     bool connectOutputTo(int client_id, int port_id, std::string* error_out = nullptr);
+    bool connectOutputExclusive(int client_id, int port_id, std::string* error_out = nullptr);
+    bool connectDefaultOutputExclusive(const std::string& client_substr,
+                                       const std::string& port_substr,
+                                       AlsaPortInfo* matched_out = nullptr,
+                                       std::string* error_out = nullptr);
+    bool isConnectedToOutput(const std::string& client_substr, const std::string& port_substr);
     bool connectInputFrom(int client_id, int port_id, std::string* error_out = nullptr);
     bool disconnectOutputFrom(int client_id, int port_id, std::string* error_out = nullptr);
     bool disconnectInputFrom(int client_id, int port_id, std::string* error_out = nullptr);
@@ -95,6 +113,8 @@ public:
 
     bool sendDirect(const MidiMessage& msg, bool drain = true) override;
     bool sendSysEx(const std::vector<uint8_t>& bytes, bool drain = true) override;
+    // Non-blocking single-attempt SysEx send for GUI timer loops (zero sleep).
+    SysExSendResult trySendSysEx(const std::vector<uint8_t>& bytes, bool drain = true);
     // Sends a batch of F0..F7 SysEx packets with inter-packet pacing to prevent
     // ALSA pool exhaustion and downstream stdout/pipe saturation on large batches.
     bool sendSysExBatch(const std::vector<std::vector<uint8_t>>& packets,
@@ -108,7 +128,7 @@ public:
 private:
     std::vector<AlsaPortInfo> enumeratePorts(unsigned int required_caps) const;
 
-    mutable std::mutex seq_mutex_;
+    mutable PiMutex seq_mutex_;
     snd_seq_t* seq_ = nullptr;
     int client_id_ = -1;
     int out_port_ = -1;

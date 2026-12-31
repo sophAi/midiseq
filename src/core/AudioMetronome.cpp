@@ -206,14 +206,17 @@ void AudioMetronome::workerLoop() {
         pollfd pfd{};
         pfd.fd = event_fd_;
         pfd.events = POLLIN;
-        const int timeout_ms = (pcm != nullptr) ? 2000 : -1;
+        const bool keep = keep_alive_.load(std::memory_order_acquire);
+        const int timeout_ms = (pcm != nullptr) ? (keep ? -1 : kIdleCloseTimeoutMs) : -1;
         const int pr = ::poll(&pfd, 1, timeout_ms);
         if (stop_requested_.load(std::memory_order_acquire)) {
             break;
         }
         if (pr == 0) {
-            // Idle timeout with PCM open -> release device cleanly.
-            closePcm(pcm);
+            // Idle timeout with PCM open -> release device cleanly if not kept alive.
+            if (!keep_alive_.load(std::memory_order_acquire)) {
+                closePcm(pcm);
+            }
             continue;
         }
         if (pr < 0) {
@@ -224,7 +227,14 @@ void AudioMetronome::workerLoop() {
         }
 
         drainQueueIntoVoices();
-        if (!anyVoiceActive() || !audio_output_enabled_.load(std::memory_order_relaxed)) {
+        if (!audio_output_enabled_.load(std::memory_order_relaxed)) {
+            for (auto& v : voices) v.active = false;
+            if (pcm != nullptr) {
+                closePcm(pcm);
+            }
+            continue;
+        }
+        if (!anyVoiceActive()) {
             for (auto& v : voices) v.active = false;
             continue;
         }

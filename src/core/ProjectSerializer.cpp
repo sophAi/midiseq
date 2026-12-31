@@ -175,6 +175,42 @@ void writeJson(std::ostringstream& oss, const JsonValue& v, int indent) {
     }
 }
 
+void writeCompactJson(std::ostringstream& oss, const JsonValue& v) {
+    if (v.isNull()) {
+        oss << "null";
+    } else if (v.isBool()) {
+        oss << (v.asBool() ? "true" : "false");
+    } else if (v.isNumber()) {
+        const double d = v.asDouble();
+        if (!std::isfinite(d)) {
+            oss << "0";
+        } else if (std::floor(d) == d && std::abs(d) < 1e15) {
+            oss << static_cast<int64_t>(d);
+        } else {
+            oss << std::setprecision(15) << d;
+        }
+    } else if (v.isString()) {
+        writeEscapedString(oss, v.asString());
+    } else if (const auto* arr = v.asArray()) {
+        oss << "[";
+        for (size_t i = 0; i < arr->size(); ++i) {
+            if (i > 0) oss << ",";
+            writeCompactJson(oss, (*arr)[i]);
+        }
+        oss << "]";
+    } else if (const auto* obj = v.asObject()) {
+        oss << "{";
+        size_t i = 0;
+        for (const auto& [k, val] : *obj) {
+            if (i++ > 0) oss << ",";
+            writeEscapedString(oss, k);
+            oss << ":";
+            writeCompactJson(oss, val);
+        }
+        oss << "}";
+    }
+}
+
 class JsonParser {
 public:
     explicit JsonParser(const std::string& input) : src_(input) {}
@@ -1239,17 +1275,42 @@ std::string ProjectSerializer::toJsonString(const Song& song) {
     }
     root["clips"] = std::move(clips_arr);
 
-    // Embedded startup SysEx batch (e.g. syxg100-standalone transactional .syx)
+    // Merged Markers / Vertical Divider Lines
+    JsonArray markers_arr;
+    markers_arr.reserve(song.markers.size());
+    for (const auto& m : song.markers) {
+        JsonObject mo;
+        mo["id"] = static_cast<int64_t>(m.id);
+        mo["tick"] = static_cast<int64_t>(m.tick);
+        mo["name"] = m.name;
+        mo["color_rgb"] = static_cast<int64_t>(m.color_rgb & 0xFFFFFFu);
+        mo["show_vertical_line"] = m.show_vertical_line;
+        markers_arr.emplace_back(std::move(mo));
+    }
+    root["markers"] = std::move(markers_arr);
+
+    // Embedded startup SysEx batch (e.g. hybridsynths transactional .syx)
     root["auto_send_startup_sysex"] = song.auto_send_startup_sysex;
     root["sysex_pacing_ms"] = song.sysex_pacing_ms;
     JsonArray syx_arr;
-    syx_arr.reserve(song.startup_sysex.size());
-    for (const auto& pkt : song.startup_sysex) {
+    const auto& syx_list = song.startupSysEx();
+    syx_arr.reserve(syx_list.size());
+    for (const auto& pkt : syx_list) {
         if (pkt.size() >= 2 && pkt.front() == 0xF0 && pkt.back() == 0xF7) {
             syx_arr.push_back(formatSysExHex(pkt));
         }
     }
     root["startup_sysex"] = std::move(syx_arr);
+
+    // HybridSynths full state JSON object (Format F1)
+    if (song.hasHybridSynthsState()) {
+        JsonParser parser(song.hybridSynthsStateJson());
+        JsonValue hs_val;
+        std::string parse_err;
+        if (parser.parse(hs_val, &parse_err) && hs_val.isObject()) {
+            root["hybridsynths_state"] = std::move(hs_val);
+        }
+    }
 
     std::ostringstream oss;
     writeJson(oss, JsonValue(std::move(root)), 0);
@@ -1530,6 +1591,24 @@ bool ProjectSerializer::fromJsonString(const std::string& json_text,
         song.syncClipsFromSteps();
     }
 
+    if (const auto* mv = root_val.get("markers")) {
+        if (const auto* marr = mv->asArray()) {
+            for (const auto& item : *marr) {
+                if (!item.isObject()) continue;
+                TimelineMarker m;
+                if (const auto* v = item.get("id")) m.id = static_cast<uint64_t>(std::max<int64_t>(0, v->asInt64(0)));
+                if (const auto* v = item.get("tick")) m.tick = std::max<Tick>(0, v->asInt64(0));
+                if (const auto* v = item.get("name")) m.name = v->asString("");
+                if (const auto* v = item.get("color_rgb")) {
+                    m.color_rgb = static_cast<uint32_t>(std::clamp<int64_t>(v->asInt64(0), 0, 0xFFFFFF));
+                }
+                if (const auto* v = item.get("show_vertical_line")) m.show_vertical_line = v->asBool(true);
+                song.markers.push_back(std::move(m));
+            }
+            song.normalizeMarkers();
+        }
+    }
+
     if (const auto* v = root_val.get("auto_send_startup_sysex")) {
         song.auto_send_startup_sysex = v->asBool(true);
     }
@@ -1538,14 +1617,23 @@ bool ProjectSerializer::fromJsonString(const std::string& json_text,
     }
     if (const auto* syx_v = root_val.get("startup_sysex")) {
         if (const auto* sarr = syx_v->asArray()) {
+            Song::SysExPacketList pkts;
+            pkts.reserve(sarr->size());
             for (const auto& item : *sarr) {
                 if (!item.isString()) continue;
                 std::vector<uint8_t> pkt;
                 if (parseSysExHex(item.asString(), pkt)) {
-                    song.startup_sysex.push_back(std::move(pkt));
+                    pkts.push_back(std::move(pkt));
                 }
             }
+            song.setStartupSysEx(std::move(pkts));
         }
+    }
+
+    if (const auto* hs_v = root_val.get("hybridsynths_state"); hs_v && hs_v->isObject()) {
+        std::ostringstream hs_oss;
+        writeCompactJson(hs_oss, *hs_v);
+        song.setHybridSynthsStateJson(hs_oss.str());
     }
 
     out_song = std::move(song);

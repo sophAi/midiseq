@@ -35,7 +35,7 @@ AlsaMidiBackend::~AlsaMidiBackend() {
 
 bool AlsaMidiBackend::open(const std::string& client_name, std::string* error_out) {
     close();
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
 
     int err = snd_seq_open(&seq_, "default", SND_SEQ_OPEN_DUPLEX, SND_SEQ_NONBLOCK);
     if (err < 0) {
@@ -103,7 +103,7 @@ bool AlsaMidiBackend::open(const std::string& client_name, std::string* error_ou
 }
 
 void AlsaMidiBackend::close() noexcept {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     if (seq_) {
         if (out_port_ >= 0) {
             snd_seq_delete_simple_port(seq_, out_port_);
@@ -130,7 +130,7 @@ std::vector<AlsaPortInfo> AlsaMidiBackend::listInputSources() const {
 }
 
 void AlsaMidiBackend::refreshConnectionsFromAlsa() {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     connected_outputs_.clear();
     connected_inputs_.clear();
     if (!seq_ || client_id_ < 0) {
@@ -235,7 +235,7 @@ bool AlsaMidiBackend::connectDefaultOutput(const std::string& client_substr,
 }
 
 std::vector<AlsaPortInfo> AlsaMidiBackend::enumeratePorts(unsigned int required_caps) const {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     std::vector<AlsaPortInfo> result;
     if (!seq_) {
         return result;
@@ -275,7 +275,7 @@ std::vector<AlsaPortInfo> AlsaMidiBackend::enumeratePorts(unsigned int required_
 }
 
 bool AlsaMidiBackend::connectOutputTo(int client_id, int port_id, std::string* error_out) {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     if (!seq_ || out_port_ < 0) {
         if (error_out) {
             *error_out = "ALSA sequencer output port is not open";
@@ -297,8 +297,62 @@ bool AlsaMidiBackend::connectOutputTo(int client_id, int port_id, std::string* e
     return true;
 }
 
+bool AlsaMidiBackend::connectOutputExclusive(int client_id, int port_id, std::string* error_out) {
+    refreshConnectionsFromAlsa();
+    const auto existing = connectedOutputs();
+    bool already_connected = false;
+    for (const auto& [c, p] : existing) {
+        if (c == client_id && p == port_id) {
+            already_connected = true;
+            continue;
+        }
+        (void)disconnectOutputFrom(c, p, nullptr);
+    }
+    if (!already_connected) {
+        return connectOutputTo(client_id, port_id, error_out);
+    }
+    return true;
+}
+
+bool AlsaMidiBackend::connectDefaultOutputExclusive(const std::string& client_substr,
+                                                    const std::string& port_substr,
+                                                    AlsaPortInfo* matched_out,
+                                                    std::string* error_out) {
+    AlsaPortInfo info;
+    if (!findOutputDestination(client_substr, port_substr, info)) {
+        if (error_out) {
+            *error_out = "Default MIDI output not found: " + client_substr + " / " + port_substr;
+        }
+        return false;
+    }
+    if (!connectOutputExclusive(info.client_id, info.port_id, error_out)) {
+        return false;
+    }
+    if (matched_out) {
+        *matched_out = info;
+    }
+    return true;
+}
+
+bool AlsaMidiBackend::isConnectedToOutput(const std::string& client_substr,
+                                          const std::string& port_substr) {
+    refreshConnectionsFromAlsa();
+    const auto outs = listOutputDestinations();
+    const auto conns = connectedOutputs();
+    for (const auto& [cid, pid] : conns) {
+        for (const auto& p : outs) {
+            if (p.client_id == cid && p.port_id == pid &&
+                containsCaseInsensitive(p.client_name, client_substr) &&
+                containsCaseInsensitive(p.port_name, port_substr)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool AlsaMidiBackend::connectInputFrom(int client_id, int port_id, std::string* error_out) {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     if (!seq_ || in_port_ < 0) {
         if (error_out) {
             *error_out = "ALSA sequencer input port is not open";
@@ -321,7 +375,7 @@ bool AlsaMidiBackend::connectInputFrom(int client_id, int port_id, std::string* 
 }
 
 bool AlsaMidiBackend::disconnectOutputFrom(int client_id, int port_id, std::string* error_out) {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     if (!seq_ || out_port_ < 0) {
         if (error_out) {
             *error_out = "ALSA sequencer output port is not open";
@@ -343,7 +397,7 @@ bool AlsaMidiBackend::disconnectOutputFrom(int client_id, int port_id, std::stri
 }
 
 bool AlsaMidiBackend::disconnectInputFrom(int client_id, int port_id, std::string* error_out) {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     if (!seq_ || in_port_ < 0) {
         if (error_out) {
             *error_out = "ALSA sequencer input port is not open";
@@ -365,24 +419,24 @@ bool AlsaMidiBackend::disconnectInputFrom(int client_id, int port_id, std::strin
 }
 
 bool AlsaMidiBackend::isOutputConnected(int client_id, int port_id) const {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     return std::find(connected_outputs_.begin(), connected_outputs_.end(),
                      std::make_pair(client_id, port_id)) != connected_outputs_.end();
 }
 
 bool AlsaMidiBackend::isInputConnected(int client_id, int port_id) const {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     return std::find(connected_inputs_.begin(), connected_inputs_.end(),
                      std::make_pair(client_id, port_id)) != connected_inputs_.end();
 }
 
 std::vector<std::pair<int, int>> AlsaMidiBackend::connectedOutputs() const {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     return connected_outputs_;
 }
 
 std::vector<std::pair<int, int>> AlsaMidiBackend::connectedInputs() const {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     return connected_inputs_;
 }
 
@@ -410,7 +464,7 @@ bool AlsaMidiBackend::parsePortAddress(const std::string& addr, int& client_id, 
 }
 
 bool AlsaMidiBackend::sendDirect(const MidiMessage& msg, bool drain) {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     if (!seq_ || out_port_ < 0) {
         return false;
     }
@@ -473,7 +527,7 @@ bool AlsaMidiBackend::sendSysEx(const std::vector<uint8_t>& bytes, bool drain) {
     int err = -EAGAIN;
     for (int attempt = 0; attempt < kMaxRetries; ++attempt) {
         {
-            std::lock_guard<std::mutex> lock(seq_mutex_);
+            std::lock_guard<PiMutex> lock(seq_mutex_);
             if (!seq_ || out_port_ < 0) {
                 return false;
             }
@@ -509,7 +563,7 @@ bool AlsaMidiBackend::sendSysEx(const std::vector<uint8_t>& bytes, bool drain) {
         for (int attempt = 0; attempt < 25; ++attempt) {
             int rc = 0;
             {
-                std::lock_guard<std::mutex> lock(seq_mutex_);
+                std::lock_guard<PiMutex> lock(seq_mutex_);
                 if (!seq_) return false;
                 rc = snd_seq_drain_output(seq_);
             }
@@ -520,6 +574,42 @@ bool AlsaMidiBackend::sendSysEx(const std::vector<uint8_t>& bytes, bool drain) {
         }
     }
     return true;
+}
+
+SysExSendResult AlsaMidiBackend::trySendSysEx(const std::vector<uint8_t>& bytes, bool drain) {
+    if (bytes.size() < 2 || bytes.front() != 0xF0 || bytes.back() != 0xF7) {
+        return SysExSendResult::Error;
+    }
+    std::lock_guard<PiMutex> lock(seq_mutex_);
+    if (!seq_ || out_port_ < 0) {
+        return SysExSendResult::Error;
+    }
+    snd_seq_event_t ev;
+    snd_seq_ev_clear(&ev);
+    snd_seq_ev_set_source(&ev, out_port_);
+    snd_seq_ev_set_subs(&ev);
+    snd_seq_ev_set_direct(&ev);
+    snd_seq_ev_set_sysex(&ev, static_cast<unsigned int>(bytes.size()),
+                         const_cast<uint8_t*>(bytes.data()));
+    const int err = snd_seq_event_output(seq_, &ev);
+    if (err < 0) {
+        if (err == -EAGAIN || err == -ENOMEM) {
+            snd_seq_drain_output(seq_);
+            return SysExSendResult::WouldBlock;
+        }
+        return SysExSendResult::Error;
+    }
+    if (!drain) {
+        return SysExSendResult::Sent;
+    }
+    const int rc = snd_seq_drain_output(seq_);
+    if (rc == 0) {
+        return SysExSendResult::Sent;
+    }
+    if (rc > 0 || rc == -EAGAIN) {
+        return SysExSendResult::DrainPending;
+    }
+    return SysExSendResult::Error;
 }
 
 bool AlsaMidiBackend::sendSysExBatch(const std::vector<std::vector<uint8_t>>& packets,
@@ -555,14 +645,14 @@ bool AlsaMidiBackend::sendSysExBatch(const std::vector<std::vector<uint8_t>>& pa
 }
 
 void AlsaMidiBackend::drainOutput() {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     if (seq_) {
         snd_seq_drain_output(seq_);
     }
 }
 
 int AlsaMidiBackend::drainOutputStatus() {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     if (!seq_) {
         return 0;
     }
@@ -570,7 +660,7 @@ int AlsaMidiBackend::drainOutputStatus() {
 }
 
 bool AlsaMidiBackend::pollInput(MidiMessage& out_msg) {
-    std::lock_guard<std::mutex> lock(seq_mutex_);
+    std::lock_guard<PiMutex> lock(seq_mutex_);
     if (!seq_) {
         return false;
     }

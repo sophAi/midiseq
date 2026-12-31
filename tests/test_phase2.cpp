@@ -1402,7 +1402,7 @@ void testGlobalVolumeAndTempoCompilation() {
         auto& b2 = s.createBlock("C2", "BlkCC7", 2, kBar, 4); b2.addNote(0, 480, 60, 100); b2.setCCEvent(0, 7, 60);
         auto& b3 = s.createBlock("C3", "Fallback", 3, kBar, 4); b3.addNote(0, 480, 60, 100);
         s.tracks[0].initial_volume = 80;
-        s.startup_sysex.push_back({0xF0, 0x43, 0x10, 0x4C, 0x08, 0x01, 0x0B, 0x50, 0xF7});  // Ch 1 = 80 (0x50)
+        s.appendStartupSysEx({0xF0, 0x43, 0x10, 0x4C, 0x08, 0x01, 0x0B, 0x50, 0xF7});  // Ch 1 = 80 (0x50)
         s.addClip(0, "C0", 0, kBar);
         s.addClip(1, "C1", 0, kBar);
         s.addClip(2, "C2", 0, kBar);
@@ -3051,6 +3051,33 @@ void testBlockCacheParallelAndAsyncCompiler() {
     }
 }
 
+void testStartupSysexCowAndWorkerPoolBound() {
+    using namespace midiseq;
+    Song orig;
+    orig.appendStartupSysEx({0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7});
+    Song copy = orig;
+    // P2-8: Copying Song shares immutable startup_sysex buffer without deep copy
+    CHECK(orig.startup_sysex != nullptr);
+    CHECK(copy.startup_sysex.get() == orig.startup_sysex.get());
+    copy.appendStartupSysEx({0xF0, 0x7D, 0x53, 0x59, 0x58, 0x47, 0x01, 0x7F, 0xF7});
+    CHECK(copy.startup_sysex.get() != orig.startup_sysex.get());
+    CHECK(orig.startupSysEx().size() == 1);
+    CHECK(copy.startupSysEx().size() == 2);
+
+    // P0-1: Default compile worker pool is bounded to <= 4 total threads (unless env overridden)
+    Song multi;
+    for (uint8_t ch = 0; ch < 8; ++ch) {
+        const std::string id = "P" + std::to_string(ch);
+        auto& blk = multi.createBlock(id, id, ch, kPPQ * 4, 4);
+        blk.addNote(0, 480, static_cast<uint8_t>(60 + ch), 96);
+        multi.addClip(ch, id, 0, kPPQ * 4);
+    }
+    (void)multi.compileToSequence(false);
+    const auto stats = multi.lastCompileStats();
+    CHECK(stats.last_worker_threads >= 1);
+    CHECK(stats.last_worker_threads <= 4);
+}
+
 }  // namespace
 
 int main() {
@@ -3061,6 +3088,7 @@ int main() {
     testChordVariationVoicingsAndVoiceLeading();
     testChordOptimizerProcessor();
     testBlockCacheParallelAndAsyncCompiler();
+    testStartupSysexCowAndWorkerPoolBound();
     testChordProgressionPipeline();
     testDrumPatternProcessor();
     testBasslineAndRhythmCompProcessors();

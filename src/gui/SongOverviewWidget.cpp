@@ -146,6 +146,13 @@ void SongOverviewWidget::setPlayheadTick(Tick tick) {
     update();
 }
 
+void SongOverviewWidget::setShowMarkerRegionFill(bool show) {
+    if (show_marker_region_fill_ != show) {
+        show_marker_region_fill_ = show;
+        update();
+    }
+}
+
 void SongOverviewWidget::refreshFromSong() {
     update();
 }
@@ -206,6 +213,43 @@ void SongOverviewWidget::paintEvent(QPaintEvent*) {
     // 1. Background
     p.fillRect(rect(), QColor(26, 29, 36));
 
+    // 1b. Marker section color fills confined to top Bar strip ([Mark_i, Mark_{i+1}))
+    bool has_named_marker_fill = false;
+    const int marker_fill_a = UiThemeManager::instance().markerFillAlpha();
+    const int marker_top_a = std::clamp(marker_fill_a + 25, 0, 255);
+    if (show_marker_region_fill_ && !song_.markers.empty()) {
+        std::vector<const TimelineMarker*> named;
+        named.reserve(song_.markers.size());
+        for (const auto& m : song_.markers) {
+            if (!m.name.empty()) {
+                named.push_back(&m);
+            }
+        }
+        if (!named.empty()) {
+            has_named_marker_fill = true;
+            const int edge_a = std::clamp(std::max(marker_fill_a, 215), 0, 255);
+            for (size_t i = 0; i < named.size(); ++i) {
+                const Tick start_t = named[i]->tick;
+                const Tick end_t = (i + 1 < named.size()) ? named[i + 1]->tick : total_ticks_;
+                const int x1 = tickToX(start_t);
+                const int x2 = (i + 1 < named.size()) ? tickToX(end_t) : (w - 1);
+                if (x2 <= x1) continue;
+                const QColor base = (named[i]->color_rgb != 0)
+                                        ? QColor((named[i]->color_rgb >> 16) & 0xFF,
+                                                 (named[i]->color_rgb >> 8) & 0xFF,
+                                                 named[i]->color_rgb & 0xFF)
+                                        : QColor(255, 183, 77);
+                QColor top_fill = base;
+                top_fill.setAlpha(marker_top_a);
+                p.fillRect(x1, 0, x2 - x1, kTopMargin, top_fill);
+
+                QColor edge_fill = base;
+                edge_fill.setAlpha(edge_a);
+                p.fillRect(x1, 0, x2 - x1, 2, edge_fill);
+            }
+        }
+    }
+
     // 2. Dynamic power-of-2 Bar grid lines & non-overlapping labels in top strip
     const int total_bars = std::max(1, static_cast<int>(total_ticks_ / kBarTicks));
     QFont f = p.font();
@@ -225,7 +269,25 @@ void SongOverviewWidget::paintEvent(QPaintEvent*) {
             const QString label = QString::number(bar + 1);
             const int lw = fm.horizontalAdvance(label);
             if (x + 2 + lw <= w - 2) {
-                p.setPen(QColor(138, 148, 166));
+                QColor label_col(138, 148, 166);
+                if (has_named_marker_fill) {
+                    if (const auto* active_m = song_.findActiveNamedMarkerAtTick(t)) {
+                        const QColor base = (active_m->color_rgb != 0)
+                                                ? QColor((active_m->color_rgb >> 16) & 0xFF,
+                                                         (active_m->color_rgb >> 8) & 0xFF,
+                                                         active_m->color_rgb & 0xFF)
+                                                : QColor(255, 183, 77);
+                        const double a = static_cast<double>(marker_top_a) / 255.0;
+                        const int br = static_cast<int>(std::llround(26.0 * (1.0 - a) + base.red() * a));
+                        const int bg = static_cast<int>(std::llround(29.0 * (1.0 - a) + base.green() * a));
+                        const int bb = static_cast<int>(std::llround(36.0 * (1.0 - a) + base.blue() * a));
+                        const int lum = (br * 299 + bg * 587 + bb * 114) / 1000;
+                        label_col = (lum > 145) ? QColor(20, 24, 30) : QColor(240, 244, 248);
+                    } else {
+                        label_col = QColor(200, 208, 220);
+                    }
+                }
+                p.setPen(label_col);
                 p.drawText(x + 2, 0, lw + 4, kTopMargin, Qt::AlignLeft | Qt::AlignVCenter, label);
             }
         }
@@ -368,7 +430,7 @@ void SongOverviewWidget::paintEvent(QPaintEvent*) {
         }
     }
 
-    // 5. Dim outside viewport + Viewport rectangle + edge zoom handles
+    // 5. Dim outside viewport
     const int vx1 = tickToX(vis_start_tick_);
     const int vx2 = std::max(vx1 + 6, tickToX(vis_end_tick_));
     if (vx1 > 1) {
@@ -378,10 +440,36 @@ void SongOverviewWidget::paintEvent(QPaintEvent*) {
         p.fillRect(vx2, kTopMargin, (w - 1) - vx2, h - kTopMargin - 1, QColor(0, 0, 0, 110));
     }
 
+    // 4c. Timeline Markers & Vertical Divider Lines (drawn above outside dim so always crisp even when Extend is OFF)
+    if (!song_.markers.empty()) {
+        for (const auto& m : song_.markers) {
+            const int mx = tickToX(m.tick);
+            QColor mc = (m.color_rgb != 0)
+                            ? QColor((m.color_rgb >> 16) & 0xFF,
+                                     (m.color_rgb >> 8) & 0xFF,
+                                     m.color_rgb & 0xFF)
+                            : (m.name.empty() ? QColor(77, 208, 225) : QColor(255, 183, 77));
+            if (m.show_vertical_line) {
+                QColor lc = mc;
+                lc.setAlpha(m.name.empty() ? 200 : 230);
+                p.setPen(QPen(lc, 1.5, m.name.empty() ? Qt::DashLine : Qt::SolidLine));
+                p.drawLine(mx, 0, mx, h - 1);
+            }
+            if (!m.name.empty()) {
+                p.setPen(Qt::NoPen);
+                p.setBrush(mc);
+                QPolygon flag;
+                flag << QPoint(mx, 0) << QPoint(mx + 6, 0) << QPoint(mx, 6);
+                p.drawPolygon(flag);
+            }
+        }
+    }
+
+    // 5b. Viewport rectangle border (no interior fill) + edge zoom handles
     const auto& theme = UiThemeManager::instance();
     const QRect vp_rect(vx1, kTopMargin, std::min(w - 1, vx2) - vx1, h - kTopMargin - 1);
     const bool is_auto = (target_ == OverviewTarget::GlobalAutomation);
-    p.fillRect(vp_rect, is_auto ? QColor(38, 198, 218, 42) : theme.overviewBoxFillColor());
+    p.setBrush(Qt::NoBrush);
     p.setPen(QPen(theme.overviewBoxColor(), static_cast<qreal>(theme.overviewBoxLineWidth())));
     p.drawRect(vp_rect);
     if (is_auto) {

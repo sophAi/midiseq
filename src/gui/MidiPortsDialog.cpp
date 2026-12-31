@@ -5,13 +5,16 @@
 #include <QListWidget>
 #include <QListWidgetItem>
 #include <QMessageBox>
+#include <QPointer>
 #include <QPushButton>
 #include <QVBoxLayout>
 
 namespace midiseq::gui {
 
-MidiPortsDialog::MidiPortsDialog(AlsaMidiBackend& backend, QWidget* parent)
-    : QDialog(parent), backend_(backend) {
+MidiPortsDialog::MidiPortsDialog(AlsaMidiBackend& backend,
+                                 QWidget* parent,
+                                 ConnectHybridSynthsFn connect_hs_fn)
+    : QDialog(parent), backend_(backend), connect_hs_fn_(std::move(connect_hs_fn)) {
     setWindowTitle(QStringLiteral("ALSA Sequencer MIDI Ports"));
     resize(540, 480);
 
@@ -30,15 +33,15 @@ MidiPortsDialog::MidiPortsDialog(AlsaMidiBackend& backend, QWidget* parent)
     client_info_label_->setStyleSheet(QStringLiteral("font-weight: bold; padding: 2px 0;"));
     root->addWidget(client_info_label_);
 
-    // MIDI Out header + Connect SYXG100 + Refresh MIDI Out
+    // MIDI Out header + Connect HybridSynths + Refresh MIDI Out
     auto* out_hdr = new QHBoxLayout();
     out_hdr->addWidget(new QLabel(QStringLiteral("MIDI Output Destinations (Writable Ports):"), this));
     out_hdr->addStretch(1);
-    auto* syxg_btn = new QPushButton(QStringLiteral("Connect SYXG100"), this);
-    syxg_btn->setToolTip(QStringLiteral("Connect MIDI Out to SYXG100-Hybrid / MIDI In"));
+    auto* synth_btn = new QPushButton(QStringLiteral("Connect HybridSynths"), this);
+    synth_btn->setToolTip(QStringLiteral("Connect MIDI Out to HybridSynths / MIDI In"));
     auto* refresh_out_btn = new QPushButton(QStringLiteral("Refresh MIDI Out"), this);
     refresh_out_btn->setToolTip(QStringLiteral("Rescan available ALSA MIDI Output ports"));
-    out_hdr->addWidget(syxg_btn);
+    out_hdr->addWidget(synth_btn);
     out_hdr->addWidget(refresh_out_btn);
     root->addLayout(out_hdr);
 
@@ -79,7 +82,7 @@ MidiPortsDialog::MidiPortsDialog(AlsaMidiBackend& backend, QWidget* parent)
     btn_row->addWidget(cancel_btn);
     root->addLayout(btn_row);
 
-    connect(syxg_btn, &QPushButton::clicked, this, &MidiPortsDialog::onConnectDefaultSyxg);
+    connect(synth_btn, &QPushButton::clicked, this, &MidiPortsDialog::onConnectDefaultSynth);
     connect(refresh_out_btn, &QPushButton::clicked, this, &MidiPortsDialog::onRefreshOutputs);
     connect(refresh_in_btn, &QPushButton::clicked, this, &MidiPortsDialog::onRefreshInputs);
     connect(refresh_all_btn, &QPushButton::clicked, this, &MidiPortsDialog::onRefreshAll);
@@ -157,27 +160,43 @@ void MidiPortsDialog::onRefreshInputs() {
         QStringLiteral("Refreshed MIDI In devices (%1 available).").arg(in_list_->count()));
 }
 
-void MidiPortsDialog::onConnectDefaultSyxg() {
+void MidiPortsDialog::onConnectDefaultSynth() {
     if (!backend_.isOpen()) {
         status_label_->setText(QStringLiteral("ALSA Sequencer is not open."));
         return;
     }
     AlsaPortInfo matched;
     std::string err;
-    if (backend_.connectDefaultOutput(kDefaultSyxgClientName, kDefaultSyxgPortName, &matched, &err)) {
+    if (backend_.connectDefaultOutputExclusive(kDefaultSynthClientName, kDefaultSynthPortName, &matched, &err)) {
         modified_ = true;
         backend_.refreshConnectionsFromAlsa();
         populateOutputList();
         status_label_->setText(
-            QStringLiteral("Connected MIDI Out -> %1 / %2 (%3).")
+            QStringLiteral("Exclusively connected MIDI Out -> %1 / %2 (%3).")
                 .arg(QString::fromStdString(matched.client_name))
                 .arg(QString::fromStdString(matched.port_name))
                 .arg(QString::fromStdString(matched.address())));
-    } else {
-        populateOutputList();
-        status_label_->setText(
-            QStringLiteral("SYXG100-Hybrid / MIDI In not found. Start syxg100-standalone and click Refresh MIDI Out."));
+        return;
     }
+    if (connect_hs_fn_) {
+        status_label_->setText(QStringLiteral("Launching / connecting HybridSynths..."));
+        QPointer<MidiPortsDialog> self(this);
+        connect_hs_fn_([self](bool ok, const QString& status) {
+            if (!self) {
+                return;
+            }
+            if (ok) {
+                self->modified_ = true;
+            }
+            self->backend_.refreshConnectionsFromAlsa();
+            self->populateOutputList();
+            self->status_label_->setText(status);
+        });
+        return;
+    }
+    populateOutputList();
+    status_label_->setText(
+        QStringLiteral("HybridSynths / MIDI In not found. Start hybridsynths and click Refresh MIDI Out."));
 }
 
 bool MidiPortsDialog::applySelections() {

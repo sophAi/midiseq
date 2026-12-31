@@ -61,17 +61,76 @@ public:
     std::vector<std::string> block_order;  // Stable 1-based display order for Clip Library & Timeline IDs
     std::vector<SongStep> steps;
     std::vector<TrackClip> clips;
+    std::vector<TimelineMarker> markers;
+
+    // Merged Marker / Bookmark / Vertical Divider Line API
+    uint64_t upsertMarker(Tick tick,
+                          const std::string& name,
+                          uint32_t color_rgb = 0,
+                          bool show_vertical_line = true);
+    bool removeMarkerAtTick(Tick tick);
+    bool removeMarkerById(uint64_t id);
+    bool toggleVerticalLineAtTick(Tick tick, uint32_t default_color_rgb = 0);
+    const TimelineMarker* findMarkerAtTick(Tick tick) const noexcept;
+    const TimelineMarker* findActiveNamedMarkerAtTick(Tick tick) const noexcept;
+    std::pair<Tick, Tick> sectionBoundsAtTick(Tick tick) const noexcept;
+    void normalizeMarkers();
 
     // Loop range for timeline audition & arrangement cycling.
     bool loop_range_enabled = false;
     Tick loop_start_tick = 0;
     Tick loop_end_tick = kPPQ * 4 * 4;
 
-    // Embedded startup SysEx packets (e.g. syxg100-standalone transactional .syx batch)
-    // sent via MIDI Out when a project is loaded (paced to avoid ALSA/pipe saturation).
-    std::vector<std::vector<uint8_t>> startup_sysex;
+    // Embedded startup SysEx packets (e.g. hybridsynths transactional .syx batch)
+    // stored copy-on-write so AsyncSongCompiler snapshots copy only a shared_ptr.
+    using SysExPacketList = std::vector<std::vector<uint8_t>>;
+    std::shared_ptr<const SysExPacketList> startup_sysex;
     bool auto_send_startup_sysex = true;
     int sysex_pacing_ms = 3;
+
+    bool hasStartupSysEx() const noexcept {
+        return startup_sysex && !startup_sysex->empty();
+    }
+    const SysExPacketList& startupSysEx() const noexcept {
+        static const SysExPacketList kEmpty;
+        return startup_sysex ? *startup_sysex : kEmpty;
+    }
+    void setStartupSysEx(SysExPacketList packets) {
+        if (packets.empty()) {
+            startup_sysex.reset();
+        } else {
+            startup_sysex = std::make_shared<const SysExPacketList>(std::move(packets));
+        }
+    }
+    void appendStartupSysEx(std::vector<uint8_t> packet) {
+        SysExPacketList next;
+        if (startup_sysex) {
+            next = *startup_sysex;
+        }
+        next.push_back(std::move(packet));
+        startup_sysex = std::make_shared<const SysExPacketList>(std::move(next));
+    }
+    void clearStartupSysEx() noexcept { startup_sysex.reset(); }
+
+    // Opaque HybridSynths full state JSON object (Format F1) stored copy-on-write
+    // so AsyncSongCompiler snapshots copy only a shared_ptr and unknown fields round-trip losslessly.
+    std::shared_ptr<const std::string> hybridsynths_state_json;
+
+    bool hasHybridSynthsState() const noexcept {
+        return hybridsynths_state_json && !hybridsynths_state_json->empty();
+    }
+    const std::string& hybridSynthsStateJson() const noexcept {
+        static const std::string kEmpty;
+        return hybridsynths_state_json ? *hybridsynths_state_json : kEmpty;
+    }
+    void setHybridSynthsStateJson(std::string json_obj) {
+        if (json_obj.empty()) {
+            hybridsynths_state_json.reset();
+        } else {
+            hybridsynths_state_json = std::make_shared<const std::string>(std::move(json_obj));
+        }
+    }
+    void clearHybridSynthsState() noexcept { hybridsynths_state_json.reset(); }
 
     // Song-wide automation curves
     std::vector<TempoEvent> tempo_events;  // Legacy discrete tempo events (fallback when tempo_nodes is empty)
@@ -192,6 +251,7 @@ public:
 
 private:
     uint64_t next_clip_id_ = 1;
+    uint64_t next_marker_id_ = 1;
     mutable std::shared_ptr<BlockRenderCache> render_cache_;
 };
 

@@ -28,10 +28,13 @@ public:
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         setStyleSheet(QStringLiteral(
             "QScrollArea { background: transparent; border: none; }"
-            "QScrollBar:horizontal { height: 7px; background: transparent; margin: 0px; }"
-            "QScrollBar::handle:horizontal { background: rgba(120, 130, 145, 160); "
-            "border-radius: 3px; min-width: 24px; }"
-            "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }"));
+            "QScrollBar:horizontal { height: 7px; background: rgba(30, 36, 45, 190); "
+            "border: none; border-radius: 3px; margin: 0px; }"
+            "QScrollBar::handle:horizontal { background: rgba(66, 153, 225, 175); "
+            "border-radius: 3px; min-width: 24px; margin: 0px; }"
+            "QScrollBar::handle:horizontal:hover { background: rgba(79, 195, 247, 230); }"
+            "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; height: 0px; border: none; background: none; }"
+            "QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: none; }"));
 
         content_ = new QWidget(this);
         content_->setMinimumWidth(0);

@@ -124,6 +124,14 @@ enum class GlobalVolumeMode : uint8_t {
     CC7Volume = 1,
 };
 
+struct TimelineMarker {
+    uint64_t id = 0;
+    Tick tick = 0;
+    std::string name;             // Empty = pure vertical divider line; non-empty = named Marker (also jumpable)
+    uint32_t color_rgb = 0;       // 0xRRGGBB (0 = default color)
+    bool show_vertical_line = true;
+};
+
 constexpr int eventOrderPriority(MidiEventType type) {
     switch (type) {
         case MidiEventType::Stop:            return 0;

@@ -14,7 +14,7 @@ Song buildDefaultDemoSong(double bpm) {
     song.root_key = 0;  // C
     song.scale = ScaleType::Major;
 
-    // Configure 16-channel sequencer track metadata (voices/mix owned by syxg100-standalone)
+    // Configure 16-channel sequencer track metadata (voices/mix owned by hybridsynths)
     song.tracks[0] = {0, "Piano Chords (Alg)", false, false, false, 0};
     song.tracks[1] = {1, "Finger Bass", false, false, false, 0};
     song.tracks[2] = {2, "Arp Lead (Alg)", false, false, false, 0};

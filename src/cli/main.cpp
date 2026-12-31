@@ -45,7 +45,7 @@ void printUsage(const char* prog) {
               << "  --live-arp              Apply live 16th-note Up Arpeggiator to MIDI In\n"
               << "  --load <file.msq.json>  Load project JSON instead of demo song\n"
               << "  --export-mid <out.mid>  Export compiled song as SMF Type 1 MIDI and exit\n"
-              << "  --syx <file.syx>        Send paced .syx batch (e.g. SYXG100 setup) before playback\n"
+              << "  --syx <file.syx>        Send paced .syx batch (e.g. HybridSynths setup) before playback\n"
               << "  --sysex-reset <gm|gs|xg> Send SysEx reset before playback\n"
               << "  --help                  Show this help message\n";
 }
@@ -239,14 +239,14 @@ int main(int argc, char* argv[]) {
         std::cout << "Connected MIDI Out -> " << c << ":" << p << "\n";
     } else {
         midiseq::AlsaPortInfo matched;
-        if (backend.connectDefaultOutput(midiseq::kDefaultSyxgClientName,
-                                         midiseq::kDefaultSyxgPortName,
+        if (backend.connectDefaultOutput(midiseq::kDefaultSynthClientName,
+                                         midiseq::kDefaultSynthPortName,
                                          &matched)) {
             std::cout << "Auto-connected MIDI Out -> " << matched.address()
                       << " (" << matched.client_name << " / " << matched.port_name << ")\n";
         } else {
-            std::cout << "Default output " << midiseq::kDefaultSyxgClientName << " / "
-                      << midiseq::kDefaultSyxgPortName
+            std::cout << "Default output " << midiseq::kDefaultSynthClientName << " / "
+                      << midiseq::kDefaultSynthPortName
                       << " not found (use --connect <client:port> to pick another device).\n";
         }
     }
@@ -289,12 +289,13 @@ int main(int argc, char* argv[]) {
         }
         std::cout << "Sent .syx batch: " << pkts.size() << " packets from " << syx_file_path << "\n";
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    } else if (song.auto_send_startup_sysex && !song.startup_sysex.empty()) {
-        if (!backend.sendSysExBatch(song.startup_sysex, song.sysex_pacing_ms, nullptr, &error)) {
+    } else if (song.auto_send_startup_sysex && song.hasStartupSysEx()) {
+        const auto& syx_pkts = song.startupSysEx();
+        if (!backend.sendSysExBatch(syx_pkts, song.sysex_pacing_ms, nullptr, &error)) {
             std::cerr << "Error sending embedded startup SysEx: " << error << "\n";
             return 1;
         }
-        std::cout << "Sent embedded startup SysEx: " << song.startup_sysex.size() << " packets\n";
+        std::cout << "Sent embedded startup SysEx: " << syx_pkts.size() << " packets\n";
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 

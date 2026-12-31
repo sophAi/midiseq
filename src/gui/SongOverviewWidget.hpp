@@ -30,6 +30,8 @@ public:
     OverviewTarget overviewTarget() const noexcept { return target_; }
     void setKeyboardPanStepTicks(Tick step_ticks) noexcept;
     Tick keyboardPanStepTicks() const noexcept { return kbd_pan_step_ticks_; }
+    void setShowMarkerRegionFill(bool show);
+    bool showMarkerRegionFill() const noexcept { return show_marker_region_fill_; }
     void refreshFromSong();
 
     bool handleKeyInput(int qt_key, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
@@ -78,6 +80,7 @@ private:
     Tick vis_start_tick_ = 0;
     Tick vis_end_tick_ = 16 * 4 * kPPQ;
     Tick playhead_tick_ = 0;
+    bool show_marker_region_fill_ = true;
 
     DragMode drag_mode_ = DragMode::None;
     int last_hover_bar_ = -1;

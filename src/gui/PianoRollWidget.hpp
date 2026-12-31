@@ -114,6 +114,12 @@ public:
     void setRangeSelection(Tick anchor_tick, int anchor_pitch, Tick cursor_tick, int cursor_pitch);
 
     // Full-keyboard grid cursor & dual-mode editing API
+    static int qwertyKeyToSemitoneOffset(int qt_key) noexcept;
+    void setBaseOctave(int oct);
+    int baseOctave() const noexcept { return base_octave_; }
+    void setFollowNoteOnInput(bool follow);
+    bool followNoteOnInput() const noexcept { return follow_note_on_input_; }
+    void followEnteredNote(Tick tick, uint8_t pitch);
     Tick cursorTick() const noexcept { return cursor_tick_; }
     int cursorPitch() const noexcept { return cursor_pitch_; }
     bool isNoteEditMode() const noexcept { return note_edit_mode_; }
@@ -175,6 +181,8 @@ private:
     Tick snapTickNearest(Tick raw_tick) const noexcept;
     Tick keyboardStepTicks() const noexcept;
     uint64_t findNoteAtCell(Tick tick, int pitch) const noexcept;
+    uint64_t findNoteStartingAtCell(Tick tick, int pitch) const noexcept;
+    void scrollToNote(Tick tick, uint8_t pitch);
     bool rangeBounds(Tick& lo_tick, Tick& hi_tick_excl, int& lo_pitch, int& hi_pitch) const noexcept;
     std::vector<uint64_t> findNotesInRange() const;
     bool isNoteSelected(uint64_t note_id) const noexcept;
@@ -183,7 +191,17 @@ private:
     void commitKeyboardNoteEdit();
     void cancelKeyboardNoteEdit();
     void updateKeyboardReadout();
-    void commitEdit(MidiBlock before, const MidiBlock& after, const QString& description);
+    bool adjustLaneValuesForNotes(MidiBlock& target_blk,
+                                  const std::vector<uint64_t>& note_ids,
+                                  int dir,
+                                  bool fine,
+                                  uint8_t fallback_ch,
+                                  QString* readout_out = nullptr) const;
+    void commitEdit(MidiBlock before,
+                    const MidiBlock& after,
+                    const QString& description,
+                    int merge_id = -1,
+                    uint64_t merge_key = 0);
     void scrollToPitch(uint8_t pitch);
     void syncLaneViewportMargin();
     void updateLaneBadges();
@@ -220,6 +238,8 @@ private:
     int sel_anchor_pitch_ = 60;
     Tick cursor_tick_ = 0;
     int cursor_pitch_ = 60;
+    int base_octave_ = 4;
+    bool follow_note_on_input_ = true;
     bool note_edit_mode_ = false;
     bool kbd_edit_dirty_ = false;
     QString len_num_buf_;
@@ -257,6 +277,8 @@ private:
     QCheckBox* scale_hl_check_ = nullptr;
     QCheckBox* ghost_check_ = nullptr;
     QCheckBox* alg_overlay_check_ = nullptr;
+    QSpinBox* oct_spin_ = nullptr;
+    QCheckBox* follow_note_check_ = nullptr;
     QPushButton* max_btn_ = nullptr;
 
     // Bottom controller lane controls

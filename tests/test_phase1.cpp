@@ -858,6 +858,35 @@ void testCountInPreRollBehavior() {
     }
 }
 
+void testAudioSafetyBatchDefaultsAndKeepAlive() {
+    using namespace midiseq;
+    MockMidiBackend mock;
+    SequencerEngine engine(mock);
+    engine.setAudioMetronomeOutputEnabled(false);
+
+    // P1-6: MIDI Clock (24 PPQ / 0xF8) defaults to OFF
+    CHECK(!engine.sendMidiClock());
+    engine.setSendMidiClock(true);
+    CHECK(engine.sendMidiClock());
+    engine.setSendMidiClock(false);
+    CHECK(!engine.sendMidiClock());
+
+    // P1-4: AudioMetronome keep-alive tracks Rec-Live armed + Audio mode
+    CHECK(!engine.metronomeKeepAlive());
+    engine.setMetronomeMode(MetronomeMode::Audio);
+    CHECK(!engine.metronomeKeepAlive());
+    engine.setLiveRecordingActive(true);
+    CHECK(engine.metronomeKeepAlive());
+    engine.setMetronomeMode(MetronomeMode::MidiCh10HiHat);
+    CHECK(!engine.metronomeKeepAlive());
+    engine.setMetronomeMode(MetronomeMode::Off);
+    CHECK(!engine.metronomeKeepAlive());
+    engine.setMetronomeMode(MetronomeMode::Audio);
+    CHECK(engine.metronomeKeepAlive());
+    engine.setLiveRecordingActive(false);
+    CHECK(!engine.metronomeKeepAlive());
+}
+
 int main() {
     testActiveNoteTracker();
     testSpscRingBuffer();
@@ -868,6 +897,7 @@ int main() {
     testBatch1StabilityRegressions();
     testMetronomeRecLiveGatingAndModes();
     testCountInPreRollBehavior();
+    testAudioSafetyBatchDefaultsAndKeepAlive();
     testAlsaBackendOpenClose();
 
     if (g_failures == 0) {

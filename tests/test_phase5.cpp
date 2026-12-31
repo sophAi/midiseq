@@ -113,8 +113,8 @@ void testProjectJsonRoundTrip() {
     orig.tracks[1].mute = true;
     orig.auto_send_startup_sysex = true;
     orig.sysex_pacing_ms = 4;
-    orig.startup_sysex.push_back(buildSysExReset(SysExResetType::XG));
-    orig.startup_sysex.push_back({0xF0, 0x7D, 0x53, 0x59, 0x58, 0x47, 0x01, 0x01, 0x01, 0xF7});
+    orig.appendStartupSysEx(buildSysExReset(SysExResetType::XG));
+    orig.appendStartupSysEx({0xF0, 0x7D, 0x53, 0x59, 0x58, 0x47, 0x01, 0x01, 0x01, 0xF7});
 
     if (auto* bs1 = orig.findBlock("BS1")) {
         bs1->setCCEvent(0, 74, 32);
@@ -144,9 +144,9 @@ void testProjectJsonRoundTrip() {
     CHECK(loaded.blocks.size() == orig.blocks.size());
     CHECK(loaded.auto_send_startup_sysex == true);
     CHECK(loaded.sysex_pacing_ms == 4);
-    CHECK(loaded.startup_sysex.size() == 2);
-    CHECK(loaded.startup_sysex[0] == orig.startup_sysex[0]);
-    CHECK(loaded.startup_sysex[1] == orig.startup_sysex[1]);
+    CHECK(loaded.startupSysEx().size() == 2);
+    CHECK(loaded.startupSysEx()[0] == orig.startupSysEx()[0]);
+    CHECK(loaded.startupSysEx()[1] == orig.startupSysEx()[1]);
 
     // Verify UTF-8 \uXXXX decoding preserves non-ASCII track names
     const std::string utf8_json =
@@ -191,7 +191,7 @@ void testProjectJsonRoundTrip() {
     Song from_file;
     CHECK(ProjectSerializer::loadFromFile(tmp_path, from_file, &err));
     CHECK(from_file.blocks.size() == orig.blocks.size());
-    CHECK(from_file.startup_sysex.size() == 2);
+    CHECK(from_file.startupSysEx().size() == 2);
 }
 
 void testSmfExportAndImportRoundTrip() {
@@ -264,7 +264,7 @@ void testSmfExportAndImportRoundTrip() {
 
 void testSyxBatchAndEmbeddedProjectRoundTrip() {
     using namespace midiseq;
-    // Construct a simulated SYXG100 transactional batch including two ~2.35 KB VST2 chunks
+    // Construct a simulated HybridSynths SYXG transactional batch including two ~2.35 KB VST2 chunks
     std::vector<std::vector<uint8_t>> batch;
     batch.push_back({0xF0, 0x7D, 0x53, 0x59, 0x58, 0x47, 0x01, 0x01, 0x01, 0xF7});
     for (int c = 0; c < 2; ++c) {
@@ -849,6 +849,129 @@ void testBlockDescriptionAndTagsRoundTrip() {
     }
 }
 
+void testTimelineMarkersJsonAndSmfExport() {
+    using namespace midiseq;
+    Song s;
+    auto& blk = s.createBlock("M1", "Main", 0, kPPQ * 4 * 8, 4);
+    blk.addNote(0, kPPQ * 4, 60, 100);
+    s.addClip(0, "M1", 0, kPPQ * 4 * 8);
+
+    const Tick bar1 = 0;
+    const Tick bar3 = kPPQ * 4 * 2;
+    const Tick bar5 = kPPQ * 4 * 4;
+    const Tick bar7 = kPPQ * 4 * 6;
+
+    const uint64_t id_intro = s.upsertMarker(bar1, "Intro", 0xFFB74D, true);
+    s.toggleVerticalLineAtTick(bar3, 0x4DD0E1);  // pure vertical line
+    const uint64_t id_chorus = s.upsertMarker(bar5, "Chorus", 0x66BB6A, false);
+    CHECK(id_intro != 0 && id_chorus != 0 && id_intro != id_chorus);
+    CHECK(s.markers.size() == 3);
+
+    // [Mark1, Mark2) interval semantics (pure vertical line at bar3 does NOT shadow Intro!)
+    CHECK(s.findActiveNamedMarkerAtTick(0)->name == "Intro");
+    CHECK(s.findActiveNamedMarkerAtTick(kPPQ * 4)->name == "Intro");
+    CHECK(s.findActiveNamedMarkerAtTick(bar3)->name == "Intro");
+    CHECK(s.findActiveNamedMarkerAtTick(bar5 - 1)->name == "Intro");
+    CHECK(s.findActiveNamedMarkerAtTick(bar5)->name == "Chorus");
+    CHECK(s.findActiveNamedMarkerAtTick(bar7)->name == "Chorus");
+
+    // sectionBoundsAtTick includes vertical divider lines as section boundaries
+    const auto [s0, s1] = s.sectionBoundsAtTick(kPPQ * 4);
+    CHECK(s0 == bar1 && s1 == bar3);
+    const auto [s2, s3] = s.sectionBoundsAtTick(bar3);
+    CHECK(s2 == bar3 && s3 == bar5);
+
+    // Toggle vertical line on named marker flips flag; on pure line removes it
+    CHECK(s.toggleVerticalLineAtTick(bar5));
+    CHECK(s.findMarkerAtTick(bar5)->show_vertical_line == true);
+    CHECK(s.toggleVerticalLineAtTick(bar3));
+    CHECK(s.findMarkerAtTick(bar3) == nullptr);
+    s.toggleVerticalLineAtTick(bar3, 0x4DD0E1);
+
+    // .msq.json round-trip
+    const std::string json = ProjectSerializer::toJsonString(s);
+    Song loaded;
+    std::string err;
+    CHECK(ProjectSerializer::fromJsonString(json, loaded, &err));
+    CHECK(loaded.markers.size() == 3);
+    CHECK(loaded.findMarkerAtTick(bar1) != nullptr);
+    CHECK(loaded.findMarkerAtTick(bar1)->name == "Intro");
+    CHECK(loaded.findMarkerAtTick(bar1)->color_rgb == 0xFFB74D);
+    CHECK(loaded.findMarkerAtTick(bar3) != nullptr);
+    CHECK(loaded.findMarkerAtTick(bar3)->name.empty());
+    CHECK(loaded.findMarkerAtTick(bar5) != nullptr);
+    CHECK(loaded.findMarkerAtTick(bar5)->name == "Chorus");
+    CHECK(loaded.findMarkerAtTick(bar5)->color_rgb == 0x66BB6A);
+    CHECK(loaded.findMarkerAtTick(bar5)->show_vertical_line == true);
+
+    // SMF export writes standard Marker Meta Event (0xFF 0x06) for named markers, skips empty pure line
+    const auto bytes = SmfIo::exportSongToBytes(loaded);
+    auto containsSeq = [&](const std::string& marker_name) {
+        std::vector<uint8_t> needle = {0xFF, 0x06, static_cast<uint8_t>(marker_name.size())};
+        needle.insert(needle.end(), marker_name.begin(), marker_name.end());
+        return std::search(bytes.begin(), bytes.end(), needle.begin(), needle.end()) != bytes.end();
+    };
+    CHECK(containsSeq("Intro"));
+    CHECK(containsSeq("Chorus"));
+    const std::vector<uint8_t> empty_marker = {0xFF, 0x06, 0x00};
+    CHECK(std::search(bytes.begin(), bytes.end(), empty_marker.begin(), empty_marker.end()) == bytes.end());
+}
+
+void testPiMutexAndTrySendSysEx() {
+    using namespace midiseq;
+    PiMutex mtx;
+#if defined(__linux__)
+    CHECK(mtx.piEnabled());
+#endif
+    mtx.lock();
+    CHECK(!mtx.try_lock());
+    mtx.unlock();
+    CHECK(mtx.try_lock());
+    mtx.unlock();
+
+    AlsaMidiBackend backend;
+    std::string err;
+    if (backend.open("midiseq_pi_test", &err)) {
+#if defined(__linux__)
+        CHECK(backend.seqMutexPriorityInheritanceEnabled());
+#endif
+        CHECK(backend.trySendSysEx({0x01, 0x02}, true) == SysExSendResult::Error);
+        const auto res = backend.trySendSysEx({0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7}, true);
+        CHECK(res == SysExSendResult::Sent || res == SysExSendResult::DrainPending);
+        backend.close();
+    }
+}
+
+void testHybridSynthsStateCowAndRoundTrip() {
+    using namespace midiseq;
+    Song orig;
+    orig.bpm = 126.0;
+    const std::string hs_json =
+        R"({"engines":["syxg100","vst3"],"instances":2,"outputGain":0.875,"parts":[{"name":"鋼琴 Lead"}],"vst3States":["AQIDBA=="]})";
+    orig.setHybridSynthsStateJson(hs_json);
+
+    // CoW: copying Song shares immutable string buffer
+    Song copy = orig;
+    CHECK(orig.hybridsynths_state_json != nullptr);
+    CHECK(copy.hybridsynths_state_json.get() == orig.hybridsynths_state_json.get());
+    copy.setHybridSynthsStateJson(R"({"instances":1})");
+    CHECK(copy.hybridsynths_state_json.get() != orig.hybridsynths_state_json.get());
+    CHECK(orig.hybridSynthsStateJson() == hs_json);
+
+    // ProjectSerializer round-trip preserves hybridsynths_state object losslessly
+    const std::string project_json = ProjectSerializer::toJsonString(orig);
+    CHECK(project_json.find("\"hybridsynths_state\"") != std::string::npos);
+
+    Song loaded;
+    std::string err;
+    CHECK(ProjectSerializer::fromJsonString(project_json, loaded, &err));
+    CHECK(loaded.hasHybridSynthsState());
+    CHECK(loaded.hybridSynthsStateJson().find("\"instances\":2") != std::string::npos);
+    CHECK(loaded.hybridSynthsStateJson().find("\"outputGain\":0.875") != std::string::npos);
+    CHECK(loaded.hybridSynthsStateJson().find("AQIDBA==") != std::string::npos);
+    CHECK(loaded.hybridSynthsStateJson().find("\xE9\x8B\xBC\xE7\x90\xB4 Lead") != std::string::npos);
+}
+
 int main() {
     testNoUnsolicitedToneOverwrite();
     testControllerLaneModelHelpers();
@@ -858,11 +981,14 @@ int main() {
     testBankProgramOrderAndRoundTrip();
     testSmfExportAndImportRoundTrip();
     testSyxBatchAndEmbeddedProjectRoundTrip();
+    testPiMutexAndTrySendSysEx();
+    testHybridSynthsStateCowAndRoundTrip();
     testSysExBuilders();
     testBatch4HardeningRegressions();
     testDrumPatternJsonRoundTrip();
     testGlobalAutomationJsonAndSmfRoundTrip();
     testBlockDescriptionAndTagsRoundTrip();
+    testTimelineMarkersJsonAndSmfExport();
 
     if (g_failures == 0) {
         std::cout << "All Phase 5 tests passed.\n";

@@ -1142,6 +1142,7 @@ void BlockStudioWidget::processRecordedMidiIn(const TimedMidiMessage& tm, bool i
             step_cursor_tick_ = (insert_at + snap) % nat;
             if (piano_roll_) {
                 piano_roll_->setStepCursorTick(step_cursor_tick_);
+                piano_roll_->followEnteredNote(insert_at, tm.msg.data1);
             }
         }
         return;

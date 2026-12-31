@@ -11,6 +11,7 @@
 #include <QPointer>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 class QAction;
@@ -21,6 +22,7 @@ class QLabel;
 class QLineEdit;
 class QMdiArea;
 class QMdiSubWindow;
+class QPushButton;
 class QSettings;
 class QSpinBox;
 class QTimer;
@@ -30,6 +32,7 @@ namespace midiseq::gui {
 
 class BlockStudioWidget;
 class FocusSpotlightOverlay;
+class HybridSynthsClient;
 class PianoRollWidget;
 class SettingsWidget;
 class SongOverviewWidget;
@@ -53,8 +56,30 @@ public:
     SequencerEngine& engine() noexcept { return engine_; }
     QUndoStack* undoStack() const noexcept { return undo_stack_; }
     QMdiArea* mdiArea() const noexcept { return mdi_area_; }
-    bool isSendingSysEx() const noexcept { return !sysex_tx_queue_.empty(); }
+    bool isSendingSysEx() const noexcept {
+        return (sysex_tx_queue_ && sysex_tx_index_ < sysex_tx_queue_->size()) ||
+               sysex_cooldown_active_;
+    }
+    bool isSysExCooldownActive() const noexcept { return sysex_cooldown_active_; }
+    bool isHybridSynthsRestoring() const noexcept { return hs_restore_active_; }
+    void cancelSysExSend();
+    void cancelHybridSynthsRestore();
     void sendProjectSysExNow();
+    HybridSynthsClient* hybridSynthsClient() const noexcept { return hs_client_; }
+    bool hybridSynthsAutoDumpEnabled() const noexcept { return hs_auto_dump_on_save_; }
+    bool hybridSynthsAutoRestoreEnabled() const noexcept { return hs_auto_restore_on_open_; }
+    void setHybridSynthsAutoDump(bool enabled, bool persist = true);
+    void setHybridSynthsAutoRestore(bool enabled, bool persist = true);
+    void saveHybridSynthsSettings(QSettings& settings) const;
+    void loadHybridSynthsSettings(QSettings& settings);
+    int currentRecompileDebounceMs() const noexcept { return engine_.isPlaying() ? 70 : 20; }
+    bool sendMidiClockEnabled() const noexcept { return engine_.sendMidiClock(); }
+    void setSendMidiClock(bool enabled, bool persist = true);
+    void saveMidiClockSettings(QSettings& settings) const;
+    void loadMidiClockSettings(QSettings& settings);
+    QAction* sendClockAction() const noexcept { return send_clock_action_; }
+    // Exposed for automated GUI integration tests.
+    void applyLoadedSong(Song new_song, const QString& project_path, bool trigger_startup_sysex = false);
 
     TrackTimelineWidget* trackTimeline() const noexcept { return track_timeline_; }
     BlockStudioWidget* blockStudio() const noexcept { return block_studio_; }
@@ -108,6 +133,7 @@ public:
     QAction* zoomInAction() const noexcept { return zoom_in_action_; }
     QAction* zoomOutAction() const noexcept { return zoom_out_action_; }
     QAction* zoomResetAction() const noexcept { return zoom_reset_action_; }
+    QAction* panicAction() const noexcept { return panic_action_; }
     bool handleContextualZoom(int delta, bool persist = true);
     QLineEdit* positionEdit() const noexcept { return position_edit_; }
     QDoubleSpinBox* tooltipDelaySpin() const noexcept;
@@ -150,6 +176,7 @@ private slots:
     void onExportProjectSyx();
     void onClearProjectSyx();
     void onSendNextSysExPacket();
+    void onSysExCooldownFinished();
     void onSendSysExReset(SysExResetType type);
     void onSendCustomSysEx();
     void onReloadDemoSong();
@@ -176,8 +203,14 @@ private:
     void recompileSongToEngine(bool immediate = false);
     void scheduleBlockAuditionRecompile(const QString& block_id, bool immediate = false);
     void onRecompileDebounceTimeout();
-    void applyLoadedSong(Song new_song, const QString& project_path, bool trigger_startup_sysex = false);
     void syncMuteSoloToEngine();
+    void connectHybridSynthsInteractive(std::function<void(bool ok, const QString& status)> cb);
+    bool connectHybridSynthsExclusiveByPort(const QString& alsa_port, QString* matched_desc = nullptr);
+    void startHybridSynthsRestore(const std::string& state_json,
+                                  const QString& source_label,
+                                  bool chain_startup_sysex);
+    void saveProjectToPathAsync(const QString& path, bool update_current_path);
+    void finishSaveProjectToPath(const QString& path, bool update_current_path, const QString& dump_warning);
     void updateTransportPlayIcon(bool playing);
     void syncPositionToViews(Tick display_tick);
     void restoreFocusAfterPositionEdit();
@@ -190,6 +223,8 @@ private:
     Tick computeEditorPlayheadTick(const QString& block_id, Tick song_tick) const noexcept;
     void updateAlsaStatusMessage();
     void updateActiveBlockStatusLabel();
+    void showTransientStatusMessage(const QString& message, int timeout_ms = 3000, bool highlight_warn = false);
+    void clearTransientStatusMessage();
 
     AlsaMidiBackend backend_;
     SequencerEngine engine_;
@@ -259,21 +294,40 @@ private:
     bool spotlight_origin_blocks_ = false;
     int spotlight_origin_pane_ = 0;
 
-    // Permanent 3-zone global status bar (Left ALSA | Center Full Block Name | Right MIDI In)
-    QLabel* alsa_status_label_ = nullptr;
+    // Permanent 2-zone global status labels (placed in top main QToolBar under Option T1)
     QLabel* active_block_status_label_ = nullptr;
     QLabel* midi_in_label_ = nullptr;
+    QPushButton* alsa_ports_btn_ = nullptr;
+    QTimer* transient_status_timer_ = nullptr;
+    bool transient_status_active_ = false;
+    QString cached_block_status_text_;
+    QString cached_block_status_tooltip_;
 
     QTimer* telemetry_timer_ = nullptr;
     QTimer* sysex_timer_ = nullptr;
+    QTimer* sysex_cooldown_timer_ = nullptr;
+    bool sysex_cooldown_active_ = false;
+    bool sysex_tx_drain_pending_ = false;
+    int sysex_tx_retry_count_ = 0;
+    bool sysex_tx_has_end_batch_ = false;
+    bool sysex_tx_has_vst_ = false;
+    bool sysex_tx_has_engine_cfg_ = false;
+    size_t sysex_tx_completed_packets_ = 0;
+    size_t sysex_tx_completed_bytes_ = 0;
     AsyncSongCompiler async_compiler_;
     QTimer* recompile_debounce_timer_ = nullptr;
     bool recompile_trailing_pending_ = false;
     bool recompile_trailing_audition_ = false;
     QString recompile_trailing_audition_id_;
-    std::vector<std::vector<uint8_t>> sysex_tx_queue_;
+    std::shared_ptr<const Song::SysExPacketList> sysex_tx_queue_;
     size_t sysex_tx_index_ = 0;
     size_t sysex_tx_bytes_ = 0;
+    HybridSynthsClient* hs_client_ = nullptr;
+    bool hs_auto_dump_on_save_ = true;
+    bool hs_auto_restore_on_open_ = true;
+    bool hs_restore_active_ = false;
+    uint64_t hs_restore_gen_ = 0;
+    bool saving_project_in_flight_ = false;
     bool syncing_ui_ = false;
     bool suppress_focus_tracking_ = false;
     bool destroying_ = false;

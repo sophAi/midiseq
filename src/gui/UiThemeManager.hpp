@@ -22,6 +22,9 @@ public:
     static constexpr int kMinSpotlightDimPct = 20;
     static constexpr int kMaxSpotlightDimPct = 95;
     static constexpr int kDefaultSpotlightDimPct = 82;
+    static constexpr int kMinMarkerFillOpacityPct = 10;
+    static constexpr int kMaxMarkerFillOpacityPct = 100;
+    static constexpr int kDefaultMarkerFillOpacityPct = 35;
 
     static inline const QColor kDefaultOverviewBoxColor{255, 87, 34};   // #ff5722
     static inline const QColor kDefaultFocusAccentColor{79, 195, 247};   // #4fc3f7 (Aqua Blue)
@@ -35,15 +38,19 @@ public:
     bool showOverviewClips() const noexcept { return show_overview_clips_; }
     int spotlightDimPercent() const noexcept { return spotlight_dim_pct_; }
     int spotlightDimAlpha() const noexcept;
+    int markerFillOpacityPercent() const noexcept { return marker_fill_opacity_pct_; }
+    int markerFillAlpha() const noexcept;
 
     QColor focusAccentColor() const noexcept { return focus_accent_color_; }
     QColor selectionBgColor() const noexcept { return selection_bg_color_; }
     QColor inactiveFrameColor() const noexcept { return kInactiveFrameColor; }
+    QString scrollBarStyleSheet() const;
 
     void setOverviewBoxColor(const QColor& color, bool persist = true);
     void setOverviewBoxLineWidth(int width_px, bool persist = true);
     void setShowOverviewClips(bool show, bool persist = true);
     void setSpotlightDimPercent(int pct, bool persist = true);
+    void setMarkerFillOpacityPercent(int pct, bool persist = true);
     void setFocusAccentColor(const QColor& color, bool persist = true);
     void setSelectionBgColor(const QColor& color, bool persist = true);
     void applyPreset(const QColor& overview_box,
@@ -68,6 +75,7 @@ private:
     int overview_box_line_width_ = kDefaultOverviewBoxWidth;
     bool show_overview_clips_ = kDefaultShowOverviewClips;
     int spotlight_dim_pct_ = kDefaultSpotlightDimPct;
+    int marker_fill_opacity_pct_ = kDefaultMarkerFillOpacityPct;
     QColor focus_accent_color_ = kDefaultFocusAccentColor;
     QColor selection_bg_color_ = kDefaultSelectionBgColor;
 };

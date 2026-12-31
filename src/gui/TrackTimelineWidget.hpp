@@ -3,6 +3,7 @@
 #include "midiseq/Song.hpp"
 #include "midiseq/Types.hpp"
 
+#include <QPointer>
 #include <QString>
 #include <QWidget>
 
@@ -13,16 +14,20 @@
 
 class QCheckBox;
 class QComboBox;
+class QFrame;
 class QHBoxLayout;
 class QLabel;
 class QLineEdit;
+class QListView;
 class QListWidget;
 class QPushButton;
 class QScrollArea;
 class QSettings;
+class QSortFilterProxyModel;
 class QSpinBox;
 class QSplitter;
 class QStackedWidget;
+class QStandardItemModel;
 class QTabWidget;
 class QTableWidget;
 class QTableWidgetItem;
@@ -240,6 +245,37 @@ public:
     void refreshMelodyEditor();
     void setMelodyPanelVisible(bool visible);
 
+    // Merged Marker / Vertical Divider Line & Search Combo API
+    QComboBox* markerCombo() const noexcept { return marker_combo_; }
+    static constexpr int kMinMarkerFontPx = 8;
+    static constexpr int kMaxMarkerFontPx = 18;
+    static constexpr int kDefaultMarkerFontPx = 10;
+    int markerFontSizePx() const noexcept { return marker_font_px_; }
+    void setMarkerFontSizePx(int px, bool persist = true);
+    void resetMarkerFontSize(bool persist = true);
+    int rulerHeightPx() const noexcept;
+    QCheckBox* markerExtendCheck() const noexcept { return marker_extend_check_; }
+    bool showMarkerExtend() const noexcept { return show_marker_extend_; }
+    void setShowMarkerExtend(bool extend, bool persist = true);
+    void saveMarkerUiSettings(QSettings& settings) const;
+    void loadMarkerUiSettings(QSettings& settings);
+    bool isTimelineCursorOnRuler() const noexcept { return tl_cursor_on_ruler_; }
+    void setTimelineCursorOnRuler(bool on, Tick tick = -1);
+    bool isInlineMarkerEditorVisible() const noexcept;
+    void openInlineMarkerEditor(Tick tick);
+    void closeInlineMarkerEditor(bool commit, bool restore_canvas_focus = true);
+    void focusMarkerSearchCombo();
+    void jumpToMarkerTick(Tick tick, bool restore_focus = true);
+    void refreshMarkerCombo();
+    void syncMarkerComboToCursor();
+    uint64_t upsertMarkerProgrammatic(Tick tick,
+                                      const QString& name,
+                                      uint32_t color_rgb = 0,
+                                      bool show_vertical_line = true);
+    bool removeMarkerAtTickProgrammatic(Tick tick);
+    bool toggleVerticalLineProgrammatic(Tick tick);
+    void selectClipsInTimeRange(Tick start_tick, Tick end_tick_excl);
+
 signals:
     void trackMuteToggled(int channel, bool muted);
     void trackMixImmediateRequested(uint8_t channel, uint8_t cc_num, uint8_t value);
@@ -322,6 +358,12 @@ private:
     bool isPaintModeActive() const noexcept;
     Tick defaultClipLengthForBlock(const QString& block_id) const noexcept;
     void showClipContextMenu(uint64_t clip_id, const QPoint& global_pos);
+    void showRulerContextMenu(Tick bar_tick, const QPoint& global_pos);
+    void ensureInlineMarkerEditor();
+    void commitMarkersEdit(std::vector<TimelineMarker> before,
+                           std::vector<TimelineMarker> after,
+                           const QString& description);
+    void restoreFocusAfterMarkerSearch();
 
     Song& song_;
     QUndoStack* undo_stack_ = nullptr;
@@ -349,8 +391,9 @@ private:
     int track_row_height_ = 28;
     double custom_pixels_per_tick_ = kDefaultZoomPpt;
 
-    // Clip Timeline keyboard state (Navigate / NumericInput / ClipMove)
+    // Clip Timeline keyboard state (Navigate / NumericInput / ClipMove / Scheme K1 Ruler)
     TimelineKbdMode tl_kbd_mode_ = TimelineKbdMode::Navigate;
+    bool tl_cursor_on_ruler_ = false;
     Tick tl_cursor_tick_ = 0;
     int tl_cursor_vrow_ = 0;
     bool tl_has_range_sel_ = false;
@@ -383,6 +426,38 @@ private:
     GlobalAutomationWidget* global_auto_widget_ = nullptr;
     QWidget* top_bar_widget_ = nullptr;
     QHBoxLayout* transport_slot_layout_ = nullptr;
+    void showMarkerSearchPopup();
+    void hideMarkerSearchPopup();
+    void selectMarkerPopupRow(int row);
+    void toggleMarkerPopupFromArrow();
+    void commitMarkerPopupSelection(int row);
+    bool handleMarkerSearchKeyEvent(QKeyEvent* ke, bool is_shortcut_override);
+    void saveMarkerUiSettings() const;
+    void loadMarkerUiSettings();
+    void applyMarkerFontSize();
+    void setMarkerSearchFilter(const QString& text);
+    QWidget* inlineMarkerRow2Widget(int idx) const noexcept;
+    void updateInlineMarkerEditorVisuals();
+    QComboBox* marker_combo_ = nullptr;
+    QStandardItemModel* marker_model_ = nullptr;
+    QSortFilterProxyModel* marker_proxy_ = nullptr;
+    QListView* marker_popup_view_ = nullptr;
+    int marker_popup_active_row_ = 0;
+    QCheckBox* marker_extend_check_ = nullptr;
+    bool show_marker_extend_ = true;
+    int marker_font_px_ = kDefaultMarkerFontPx;
+    bool marker_search_active_ = false;
+    bool marker_last_key_was_delete_ = false;
+    bool marker_has_completion_ = false;
+    QString marker_typed_query_;
+    QPointer<QWidget> marker_return_focus_widget_;
+    QFrame* marker_inline_frame_ = nullptr;
+    QLineEdit* marker_inline_edit_ = nullptr;
+    QCheckBox* marker_inline_line_check_ = nullptr;
+    Tick marker_inline_tick_ = 0;
+    uint32_t marker_inline_color_ = 0xFFB74D;
+    int marker_inline_row2_idx_ = 0;
+    std::array<QPushButton*, 6> marker_inline_swatches_{};
     QCheckBox* snap_check_ = nullptr;
     QComboBox* snap_combo_ = nullptr;
     QComboBox* zoom_combo_ = nullptr;

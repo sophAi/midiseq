@@ -1,6 +1,7 @@
 #include "BlockStudioWidget.hpp"
 #include "EventListWidget.hpp"
 #include "GlobalAutomationWidget.hpp"
+#include "HybridSynthsClient.hpp"
 #include "MainWindow.hpp"
 #include "PianoRollWidget.hpp"
 #include "ProcessorEditorDialog.hpp"
@@ -21,11 +22,17 @@
 #include <QFontMetrics>
 #include <QHeaderView>
 #include <QHelpEvent>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QListWidget>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QMdiArea>
 #include <QMdiSubWindow>
 #include <QMenu>
@@ -452,11 +459,15 @@ int main(int argc, char* argv[]) {
         window.stepForward();
         CHECK(window.transportPositionTick() == midiseq::kPPQ * 4);
 
-        // Tracker QWERTY note entry protects W (D+1) from the window-level W Rewind shortcut
+        // Scheme Q2: W is no longer claimed by Tracker (released for window-level Rewind);
+        // lower-octave note keys (e.g. Z..M) remain protected from window shortcuts.
         if (QWidget* trk_canvas = mel_trk->canvasWidget()) {
-            QKeyEvent so_ev(QEvent::ShortcutOverride, Qt::Key_W, Qt::NoModifier);
-            QApplication::sendEvent(trk_canvas, &so_ev);
-            CHECK(so_ev.isAccepted());
+            QKeyEvent w_ev(QEvent::ShortcutOverride, Qt::Key_W, Qt::NoModifier);
+            QApplication::sendEvent(trk_canvas, &w_ev);
+            CHECK(!w_ev.isAccepted());
+            QKeyEvent z_ev(QEvent::ShortcutOverride, Qt::Key_Z, Qt::NoModifier);
+            QApplication::sendEvent(trk_canvas, &z_ev);
+            CHECK(z_ev.isAccepted());
         }
 
         // 1/4 Bar stepping
@@ -720,13 +731,41 @@ int main(int argc, char* argv[]) {
     }
 
     // 6. Paced non-blocking project SysEx batch transmission while stopped
-    window.song().startup_sysex = {
+    //    (P0-3: Stop Gate + tiered END_BATCH cooldown + Panic/Cancel escape valve)
+    window.song().setStartupSysEx({
         {0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7},
         {0xF0, 0x7D, 0x53, 0x59, 0x58, 0x47, 0x01, 0x7F, 0xF7},
-    };
+    });
     window.sendProjectSysExNow();
     CHECK(!window.engine().isPlaying());
     pumpEventsMs(80);
+    // Pure SYXG batch finished sending and entered 400 ms END_BATCH cooldown
+    CHECK(window.isSysExCooldownActive());
+    CHECK(window.isSendingSysEx());
+    // Stop gate blocks Play during END_BATCH cooldown
+    window.togglePlayPause();
+    pumpEventsMs(20);
+    CHECK(!window.engine().isPlaying());
+    // Wait for 400 ms cooldown to complete
+    pumpEventsMs(420);
+    CHECK(!window.isSysExCooldownActive());
+    CHECK(!window.isSendingSysEx());
+
+    // VST-containing batch enters 900 ms cooldown, and Panic cancels it immediately
+    window.song().setStartupSysEx({
+        {0xF0, 0x7D, 0x53, 0x59, 0x58, 0x47, 0x01, 0x11, 0x00, 0x00, 0xF7},
+        {0xF0, 0x7D, 0x53, 0x59, 0x58, 0x47, 0x01, 0x7F, 0xF7},
+    });
+    window.sendProjectSysExNow();
+    pumpEventsMs(80);
+    CHECK(window.isSysExCooldownActive());
+    CHECK(window.isSendingSysEx());
+    window.togglePlayPause();
+    pumpEventsMs(20);
+    CHECK(!window.engine().isPlaying());
+    window.panicAction()->trigger();
+    pumpEventsMs(20);
+    CHECK(!window.isSysExCooldownActive());
     CHECK(!window.isSendingSysEx());
 
     // 7. Playback starts, rapid Hold-Tab + WASD/Arrows navigation during live telemetry stays safe,
@@ -1015,9 +1054,17 @@ int main(int argc, char* argv[]) {
             CHECK(window.engine().liveInputEnabled());
             CHECK(window.engine().midiThru());
 
-            // Verify bottom-right permanent MIDI In status label
-            auto* midi_in_lbl = window.statusBar()->findChild<QLabel*>(QStringLiteral("midiInStatusLabel"));
-            CHECK(midi_in_lbl != nullptr);
+            // Verify bottom statusBar is hidden (Option T1), top toolbar has Block + MIDI In + ALSA Ports button,
+            // and the crowded ALSA Port status label was removed
+            CHECK(window.statusBar()->isHidden());
+            auto* top_tb = window.findChild<QToolBar*>();
+            CHECK(top_tb != nullptr);
+            auto* midi_in_lbl = top_tb ? top_tb->findChild<QLabel*>(QStringLiteral("midiInStatusLabel")) : nullptr;
+            auto* alsa_lbl = top_tb ? top_tb->findChild<QLabel*>(QStringLiteral("alsaStatusLabel")) : nullptr;
+            auto* block_lbl = top_tb ? top_tb->findChild<QLabel*>(QStringLiteral("activeBlockStatusLabel")) : nullptr;
+            auto* ports_btn = top_tb ? top_tb->findChild<QPushButton*>(QStringLiteral("alsaPortsButton")) : nullptr;
+            CHECK(alsa_lbl == nullptr);
+            CHECK(midi_in_lbl != nullptr && block_lbl != nullptr && ports_btn != nullptr);
             CHECK(midi_in_lbl && midi_in_lbl->text().contains(QStringLiteral("MIDI In:")));
 
             // Verify Chord/Arp/Rate/Oct were removed from TrackTimelineWidget Melody row
@@ -1124,15 +1171,16 @@ int main(int argc, char* argv[]) {
 
         // Verify AlsaMidiBackend::findPortByName (exact & case-insensitive)
         {
+            CHECK(std::string(midiseq::kDefaultSynthClientName) == "HybridSynths");
             std::vector<midiseq::AlsaPortInfo> sample_ports;
-            sample_ports.push_back({128, 0, "SYXG100-Hybrid", "MIDI In", 0});
+            sample_ports.push_back({128, 0, "HybridSynths", "MIDI In", 0});
             sample_ports.push_back({20, 0, "USB Keystation", "USB Keystation MIDI 1", 0});
             midiseq::AlsaPortInfo found;
             CHECK(midiseq::AlsaMidiBackend::findPortByName(
                 sample_ports, "USB Keystation", "USB Keystation MIDI 1", found));
             CHECK(found.client_id == 20 && found.port_id == 0);
             CHECK(midiseq::AlsaMidiBackend::findPortByName(
-                sample_ports, "syxg100-hybrid", "midi in", found));
+                sample_ports, "hybridsynths", "midi in", found));
             CHECK(found.client_id == 128 && found.port_id == 0);
             CHECK(!midiseq::AlsaMidiBackend::findPortByName(
                 sample_ports, "Missing", "Port", found));
@@ -2588,7 +2636,7 @@ int main(int argc, char* argv[]) {
             undo->undo();
             mel_pr->setSnapGridTicks(midiseq::kPPQ / 4);
 
-            // (b) Tracker (and top-row 7 still inserts QWERTY note)
+            // (b) Tracker (Scheme Q2: single-octave Z..M only; top-row 7 neither jumps nor inserts)
             mel_trk->setBlock(QString::fromStdString(he_blk->id));
             mel_trk->setCursor(0, 0, false);
             CHECK(mel_trk->handleKeyInput(Qt::Key_1, Qt::KeypadModifier));
@@ -2596,7 +2644,9 @@ int main(int argc, char* argv[]) {
             CHECK(mel_trk->handleKeyInput(Qt::Key_7, Qt::KeypadModifier));
             CHECK(mel_trk->cursorRow() == 0);
             const size_t tn_cnt = he_blk->notes().size();
-            CHECK(mel_trk->handleKeyInput(Qt::Key_7, Qt::NoModifier));  // top-row 7 inserts note
+            CHECK(!mel_trk->handleKeyInput(Qt::Key_7, Qt::NoModifier));  // upper-octave disabled in Q2
+            CHECK(he_blk->notes().size() == tn_cnt);
+            CHECK(mel_trk->handleKeyInput(Qt::Key_Z, Qt::NoModifier));  // Z inserts note
             CHECK(he_blk->notes().size() == tn_cnt + 1);
             undo->undo();
 
@@ -3052,13 +3102,14 @@ int main(int argc, char* argv[]) {
             pumpEventsMs(10);
             CHECK(!tl->isLiveRecordArmed());
 
-            // KeyEvent inside Tracker keeps QWERTY note 'r' (does NOT toggle Rec)
+            // Scheme Q2: 'r' is released from Tracker note entry, so 'r' now toggles Rec (Live) consistently
             tl->focusPane(midiseq::gui::TrackTimelineWidget::FocusPane::MelodyTracker);
             pumpEventsMs(10);
             QKeyEvent r_trk(QEvent::KeyPress, Qt::Key_R, Qt::NoModifier, QStringLiteral("r"));
             QApplication::sendEvent(tl->melodyTrackerEditor()->canvasWidget(), &r_trk);
             pumpEventsMs(10);
-            CHECK(!tl->isLiveRecordArmed());
+            CHECK(tl->isLiveRecordArmed());
+            tl->setLiveRecordArmed(false);
 
             // (d) Maximized Piano Roll hides overview & Restore button is wide enough (not clipped)
             auto* pr = tl->melodyPianoRoll();
@@ -3624,6 +3675,11 @@ int main(int argc, char* argv[]) {
                     QKeyEvent p_slash(QEvent::KeyPress, Qt::Key_Slash, Qt::NoModifier, QStringLiteral("/"), false);
                     QApplication::sendEvent(tl->timelineCanvasWidget(), &p_slash);
                     CHECK(!window.isFocusSpotlightVisible());
+                    if (auto* mc = tl->markerCombo(); mc && mc->lineEdit()) {
+                        QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+                        QApplication::sendEvent(mc->lineEdit(), &esc);
+                    }
+                    tl->focusPane(midiseq::gui::TrackTimelineWidget::FocusPane::ClipTimeline);
                 }
                 {
                     QKeyEvent p_tab(QEvent::KeyPress, Qt::Key_Tab, Qt::NoModifier, QString(), false);
@@ -3811,6 +3867,672 @@ int main(int argc, char* argv[]) {
             window.song().global_volume_mode = midiseq::GlobalVolumeMode::CC11Expression;
             ga->refreshFromSong();
         }
+    }
+
+    // 13. Clip Timeline Layout M1 Markers, Scheme K1 Bar Ruler Control Box, Inline Editor,
+    //     Transport Marker(/) Search Combo ([Mark1, Mark2) cursor follow) & Lines Checkbox (Option L1)
+    {
+        window.openTrackTimeline();
+        pumpEventsMs(15);
+        window.song().markers.clear();
+        tl->refreshMarkerCombo();
+
+        auto* m_combo = tl->markerCombo();
+        CHECK(m_combo != nullptr && !m_combo->toolTip().isEmpty());
+        // Global 'Lines' checkbox removed; each Marker controls show_vertical_line independently
+        CHECK(tl->findChild<QCheckBox*>(QStringLiteral("timelineMarkerLinesCheck")) == nullptr);
+
+        // Scheme K1: Up from Track 1 enters Bar ruler; Down returns to Track 1
+        tl->focusPane(midiseq::gui::TrackTimelineWidget::FocusPane::ClipTimeline);
+        tl->setTimelineCursor(0, 0);
+        CHECK(!tl->isTimelineCursorOnRuler());
+        CHECK(tl->handleTimelineKeyInput(Qt::Key_Up, Qt::NoModifier));
+        CHECK(tl->isTimelineCursorOnRuler());
+        CHECK(tl->handleTimelineKeyInput(Qt::Key_Down, Qt::NoModifier));
+        CHECK(!tl->isTimelineCursorOnRuler());
+
+        // Enter on Bar ruler opens inline floating Marker editor -> type name + Enter creates Marker
+        CHECK(tl->handleTimelineKeyInput(Qt::Key_Up, Qt::NoModifier));
+        CHECK(tl->isTimelineCursorOnRuler());
+        CHECK(tl->handleTimelineKeyInput(Qt::Key_Return, Qt::NoModifier));
+        CHECK(tl->isInlineMarkerEditorVisible());
+        auto* inline_edit = tl->findChild<QLineEdit*>(QStringLiteral("markerInlineNameEdit"));
+        CHECK(inline_edit != nullptr && !inline_edit->toolTip().isEmpty());
+        if (inline_edit) {
+            inline_edit->setText(QStringLiteral("Intro"));
+            QKeyEvent ret(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+            QApplication::sendEvent(inline_edit, &ret);
+            pumpEventsMs(10);
+        }
+        CHECK(!tl->isInlineMarkerEditorVisible());
+        CHECK(window.song().markers.size() == 1);
+        CHECK(window.song().findMarkerAtTick(0) != nullptr);
+        CHECK(window.song().findMarkerAtTick(0)->name == "Intro");
+
+        // Undo / Redo Marker creation
+        undo->undo();
+        CHECK(window.song().markers.empty());
+        undo->redo();
+        CHECK(window.song().markers.size() == 1);
+
+        // Move right to Bar 3, press 'v' to toggle pure vertical divider line
+        const midiseq::Tick bar1 = 0;
+        const midiseq::Tick bar2 = midiseq::kPPQ * 4;
+        const midiseq::Tick bar3 = midiseq::kPPQ * 8;
+        const midiseq::Tick bar5 = midiseq::kPPQ * 16;
+        tl->setSnapGridTicks(midiseq::kPPQ * 4);
+        tl->setTimelineCursorOnRuler(true, bar3);
+        CHECK(tl->handleTimelineKeyInput(Qt::Key_V, Qt::NoModifier));
+        CHECK(window.song().findMarkerAtTick(bar3) != nullptr);
+        CHECK(window.song().findMarkerAtTick(bar3)->name.empty());
+
+        // Add Mark2 ("Chorus") at Bar 5
+        tl->upsertMarkerProgrammatic(bar5, QStringLiteral("Chorus"), 0x66BB6A, true);
+        pumpEventsMs(10);
+
+        // Verify Marker combo follows cursor in [Mark1, Mark2) intervals
+        tl->setTimelineCursor(bar1, 0);
+        CHECK(m_combo->lineEdit()->text().contains(QStringLiteral("Intro")));
+        tl->setTimelineCursor(bar2, 0);
+        CHECK(m_combo->lineEdit()->text().contains(QStringLiteral("Intro")));
+        tl->setTimelineCursor(bar3, 0);  // pure vertical line does not shadow Intro!
+        CHECK(m_combo->lineEdit()->text().contains(QStringLiteral("Intro")));
+        tl->setTimelineCursor(bar5, 0);
+        CHECK(m_combo->lineEdit()->text().contains(QStringLiteral("Chorus")));
+
+        // Save current Extend / MarkerFont / MarkerFillOpacity state and verify sync + B2 visual extend + O1 opacity + QSettings persistence
+        const bool orig_extend = tl->showMarkerExtend();
+        const int orig_marker_font = tl->markerFontSizePx();
+        const int orig_marker_op = midiseq::gui::UiThemeManager::instance().markerFillOpacityPercent();
+        auto* m_extend = tl->markerExtendCheck();
+        CHECK(m_extend != nullptr && m_extend->text() == QStringLiteral("Fill") && !m_extend->toolTip().isEmpty());
+
+        // Per-bar inline Marker Line default: empty bar -> checked; existing Marker with line=false -> unchecked
+        {
+            tl->openInlineMarkerEditor(midiseq::kPPQ * 28);  // Bar 8 (no marker)
+            auto* il_cb = tl->findChild<QCheckBox*>(QStringLiteral("markerInlineLineCheck"));
+            CHECK(il_cb != nullptr && il_cb->isChecked());
+            tl->closeInlineMarkerEditor(false, false);
+
+            tl->upsertMarkerProgrammatic(midiseq::kPPQ * 28, QStringLiteral("NoLine"), 0x4DD0E1, false);
+            tl->openInlineMarkerEditor(midiseq::kPPQ * 28);
+            CHECK(il_cb != nullptr && !il_cb->isChecked());
+            tl->closeInlineMarkerEditor(false, false);
+            tl->removeMarkerAtTickProgrammatic(midiseq::kPPQ * 28);
+        }
+
+        // Extend (B2): visibly changes BOTH SongOverviewWidget AND Clip Timeline Bar ruler capsule width
+        tl->setShowMarkerExtend(false, false);
+        CHECK(!tl->showMarkerExtend());
+        CHECK(!window.songOverview()->showMarkerRegionFill());
+        pumpEventsMs(10);
+        const QImage ov_no_ext = window.songOverview()->grab().toImage();
+        const QImage tl_no_ext = tl->timelineCanvasWidget()->grab().toImage();
+
+        tl->setShowMarkerExtend(true, false);
+        CHECK(tl->showMarkerExtend());
+        CHECK(window.songOverview()->showMarkerRegionFill());
+        pumpEventsMs(10);
+        const QImage ov_with_ext = window.songOverview()->grab().toImage();
+        const QImage tl_with_ext = tl->timelineCanvasWidget()->grab().toImage();
+        CHECK(ov_no_ext != ov_with_ext);
+        CHECK(tl_no_ext != tl_with_ext);
+
+        // Unified Marker Fill Opacity (Option O1): Settings slider+spinbox (default 35%, 10%-100%)
+        auto* settings_w = window.findChild<midiseq::gui::SettingsWidget*>();
+        auto* mf_spin = settings_w ? settings_w->markerFontSpin() : nullptr;
+        auto* mop_slider = settings_w ? settings_w->markerFillOpacitySlider() : nullptr;
+        auto* mop_spin = settings_w ? settings_w->markerFillOpacitySpin() : nullptr;
+        CHECK(mf_spin != nullptr && !mf_spin->toolTip().isEmpty());
+        CHECK(mop_slider != nullptr && !mop_slider->toolTip().isEmpty());
+        CHECK(mop_spin != nullptr && !mop_spin->toolTip().isEmpty());
+        CHECK(midiseq::gui::UiThemeManager::kDefaultMarkerFillOpacityPct == 35);
+        CHECK(mop_slider && mop_slider->minimum() == 10 && mop_slider->maximum() == 100);
+        midiseq::gui::UiThemeManager::instance().setMarkerFillOpacityPercent(15, false);
+        pumpEventsMs(10);
+        const QImage ov_op15 = window.songOverview()->grab().toImage();
+        const QImage tl_op15 = tl->timelineCanvasWidget()->grab().toImage();
+        midiseq::gui::UiThemeManager::instance().setMarkerFillOpacityPercent(90, false);
+        pumpEventsMs(10);
+        const QImage ov_op90 = window.songOverview()->grab().toImage();
+        const QImage tl_op90 = tl->timelineCanvasWidget()->grab().toImage();
+        CHECK(ov_op15 != ov_op90);
+        CHECK(tl_op15 != tl_op90);
+        if (settings_w && mop_slider && mop_spin) {
+            settings_w->syncFromWidgets();
+            CHECK(mop_slider->value() == 90 && mop_spin->value() == 90);
+        }
+
+        // Scheme MF1: Bar ruler height alignment + Ctrl+Wheel on ruler
+        tl->setMarkerFontSizePx(10, false);
+        const double ppt_before_wheel = tl->pixelsPerTick();
+        {
+            QWheelEvent ruler_wheel(QPointF(24.0, 10.0), QPointF(24.0, 10.0),
+                                    QPoint(0, 0), QPoint(0, 120),
+                                    Qt::NoButton, Qt::ControlModifier,
+                                    Qt::NoScrollPhase, false);
+            QApplication::sendEvent(tl->timelineCanvasWidget(), &ruler_wheel);
+            pumpEventsMs(5);
+        }
+        CHECK(tl->markerFontSizePx() == 11);
+        CHECK(tl->pixelsPerTick() == ppt_before_wheel);
+        tl->setMarkerFontSizePx(16, false);
+        CHECK(tl->rulerHeightPx() == 34);
+        CHECK(tl->trackTable()->horizontalHeader()->height() == tl->rulerHeightPx());
+        if (settings_w && mf_spin) {
+            settings_w->syncFromWidgets();
+            CHECK(mf_spin->value() == 16);
+        }
+
+        // QSettings round-trip persistence (uses temp INI so user config is untouched)
+        {
+            QTemporaryDir tmp_dir;
+            CHECK(tmp_dir.isValid());
+            const QString ini_path = tmp_dir.path() + QStringLiteral("/marker_ui.ini");
+            QSettings tmp_set(ini_path, QSettings::IniFormat);
+            tl->setShowMarkerExtend(false, false);
+            tl->setMarkerFontSizePx(14, false);
+            midiseq::gui::UiThemeManager::instance().setMarkerFillOpacityPercent(60, false);
+            tl->saveMarkerUiSettings(tmp_set);
+            midiseq::gui::UiThemeManager::instance().saveToSettings(tmp_set);
+            tmp_set.sync();
+            tl->setShowMarkerExtend(true, false);
+            tl->setMarkerFontSizePx(10, false);
+            midiseq::gui::UiThemeManager::instance().setMarkerFillOpacityPercent(35, false);
+            tl->loadMarkerUiSettings(tmp_set);
+            midiseq::gui::UiThemeManager::instance().loadFromSettings(tmp_set);
+            CHECK(!tl->showMarkerExtend());
+            CHECK(tl->markerFontSizePx() == 14);
+            CHECK(midiseq::gui::UiThemeManager::instance().markerFillOpacityPercent() == 60);
+            CHECK(!window.songOverview()->showMarkerRegionFill());
+        }
+        tl->setShowMarkerExtend(orig_extend, false);
+        tl->setMarkerFontSizePx(orig_marker_font, false);
+        midiseq::gui::UiThemeManager::instance().setMarkerFillOpacityPercent(orig_marker_op, false);
+
+        // Scheme SB1 + Option A1: global theme-linked scrollbar QSS with hidden arrows
+        CHECK(qApp->styleSheet().contains(QStringLiteral("QScrollBar:vertical")));
+        CHECK(qApp->styleSheet().contains(QStringLiteral("height: 0px; width: 0px;")));
+        {
+            const QColor orig_accent = midiseq::gui::UiThemeManager::instance().focusAccentColor();
+            const QString orig_qss = qApp->styleSheet();
+            midiseq::gui::UiThemeManager::instance().setFocusAccentColor(QColor(56, 217, 169), false);
+            CHECK(qApp->styleSheet() != orig_qss);
+            midiseq::gui::UiThemeManager::instance().setFocusAccentColor(orig_accent, false);
+        }
+
+        // SongOverview renders Marker vertical lines visibly even when Extend is OFF
+        {
+            const bool prev_ext = tl->showMarkerExtend();
+            tl->setShowMarkerExtend(false, false);
+            const auto saved_markers = window.song().markers;
+            pumpEventsMs(10);
+            const QImage ov_with_lines = window.songOverview()->grab().toImage();
+            window.song().markers.clear();
+            window.songOverview()->refreshFromSong();
+            pumpEventsMs(10);
+            const QImage ov_no_markers = window.songOverview()->grab().toImage();
+            CHECK(ov_with_lines != ov_no_markers);
+            window.song().markers = saved_markers;
+            window.songOverview()->refreshFromSong();
+            tl->refreshMarkerCombo();
+            tl->setShowMarkerExtend(prev_ext, false);
+        }
+
+        // Direct showPopup() on Marker combo MUST NEVER open native QComboBox popup;
+        // Down moves highlight to row 1 and Key_Return immediately jumps cursor & playhead!
+        tl->setTimelineCursor(bar1, 0);
+        window.seekToPosition(bar1);
+        m_combo->showPopup();
+        pumpEventsMs(10);
+        CHECK(!m_combo->view()->isVisible());
+        auto* m_popup = tl->findChild<QListView*>(QStringLiteral("timelineMarkerSearchPopup"));
+        CHECK(m_popup != nullptr && m_popup->isVisible());
+        if (m_popup && m_popup->selectionModel()) {
+            const auto sel_init = m_popup->selectionModel()->selectedRows();
+            CHECK(sel_init.size() == 1 && sel_init.front().row() == 0);
+        }
+        {
+            QKeyEvent dn_ev(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+            QApplication::sendEvent(m_combo->lineEdit(), &dn_ev);
+            pumpEventsMs(5);
+        }
+        if (m_popup && m_popup->selectionModel()) {
+            const auto sel_dn = m_popup->selectionModel()->selectedRows();
+            CHECK(sel_dn.size() == 1 && sel_dn.front().row() == 1);
+        }
+        {
+            QKeyEvent ret_ev(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+            QApplication::sendEvent(m_combo->lineEdit(), &ret_ev);
+            pumpEventsMs(10);
+        }
+        CHECK(tl->timelineCursorTick() == bar5);
+        CHECK(window.transportPositionTick() == bar5);
+
+        // '/' shortcut focuses searchable Marker combo, filters live with inline autocomplete,
+        // never jumps until Enter/click (Option C2), and jumps BOTH cursor & playhead!
+        tl->setTimelineCursor(bar1, 0);
+        window.seekToPosition(bar1);
+        tl->focusPane(midiseq::gui::TrackTimelineWidget::FocusPane::ClipTimeline);
+        pumpEventsMs(10);
+        {
+            QKeyEvent sl_ov(QEvent::ShortcutOverride, Qt::Key_Slash, Qt::NoModifier, QStringLiteral("/"));
+            QApplication::sendEvent(tl->timelineCanvasWidget(), &sl_ov);
+            QKeyEvent sl_kp(QEvent::KeyPress, Qt::Key_Slash, Qt::NoModifier, QStringLiteral("/"));
+            QApplication::sendEvent(tl->timelineCanvasWidget(), &sl_kp);
+            pumpEventsMs(10);
+        }
+        CHECK(m_combo->lineEdit()->hasFocus());
+        // Down/Up browsing must update BOTH popup selection highlight AND NOT move cursor/playhead
+        CHECK(m_popup != nullptr && m_popup->isVisible());
+        if (m_popup && m_popup->selectionModel()) {
+            const auto sel0 = m_popup->selectionModel()->selectedRows();
+            CHECK(sel0.size() == 1 && sel0.front().row() == 0);
+        }
+        {
+            QKeyEvent dn_ev(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+            QApplication::sendEvent(m_combo->lineEdit(), &dn_ev);
+            pumpEventsMs(5);
+        }
+        if (m_popup && m_popup->selectionModel()) {
+            const auto sel1 = m_popup->selectionModel()->selectedRows();
+            CHECK(sel1.size() == 1 && sel1.front().row() == 1);
+        }
+        {
+            QKeyEvent up_ev(QEvent::KeyPress, Qt::Key_Up, Qt::NoModifier);
+            QApplication::sendEvent(m_combo->lineEdit(), &up_ev);
+            pumpEventsMs(5);
+        }
+        if (m_popup && m_popup->selectionModel()) {
+            const auto sel_back = m_popup->selectionModel()->selectedRows();
+            CHECK(sel_back.size() == 1 && sel_back.front().row() == 0);
+        }
+        CHECK(tl->timelineCursorTick() == bar1);
+        CHECK(window.transportPositionTick() == bar1);
+
+        // Live prefix filter + inline autocomplete ("ch" -> "Chorus" with "orus" selected)
+        m_combo->lineEdit()->setText(QStringLiteral("ch"));
+        emit m_combo->lineEdit()->textEdited(QStringLiteral("ch"));
+        pumpEventsMs(5);
+        CHECK(m_combo->model()->rowCount() == 1);
+        CHECK(m_combo->lineEdit()->text() == QStringLiteral("Chorus"));
+        CHECK(m_combo->lineEdit()->selectedText() == QStringLiteral("orus"));
+
+        // Option C2: single-click on completed lineEdit must NOT jump
+        {
+            const QPointF p(6.0, 6.0);
+            QMouseEvent click_ev(QEvent::MouseButtonPress, p, p, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(m_combo->lineEdit(), &click_ev);
+            pumpEventsMs(5);
+        }
+        CHECK(tl->timelineCursorTick() == bar1);
+        CHECK(window.transportPositionTick() == bar1);
+
+        // Backspace skips forced re-completion
+        {
+            QKeyEvent bs_ev(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+            QApplication::sendEvent(m_combo->lineEdit(), &bs_ev);
+            m_combo->lineEdit()->setText(QStringLiteral("ch"));
+            emit m_combo->lineEdit()->textEdited(QStringLiteral("ch"));
+            pumpEventsMs(5);
+        }
+        CHECK(m_combo->lineEdit()->text() == QStringLiteral("ch"));
+        CHECK(!m_combo->lineEdit()->hasSelectedText());
+
+        // Enter confirms jump (BOTH timeline cursor AND transport playhead move to bar5!)
+        {
+            QKeyEvent enter_ev(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+            QApplication::sendEvent(m_combo->lineEdit(), &enter_ev);
+            pumpEventsMs(10);
+        }
+        CHECK(tl->timelineCursorTick() == bar5);
+        CHECK(window.transportPositionTick() == bar5);
+        CHECK(m_combo->lineEdit()->text().contains(QStringLiteral("Chorus")));
+
+        // Verify Up/Down navigation + Esc cancel restores focus and keeps cursor tick, playhead & active marker synced
+        tl->focusPane(midiseq::gui::TrackTimelineWidget::FocusPane::ClipTimeline);
+        pumpEventsMs(10);
+        {
+            QKeyEvent sl_ov(QEvent::ShortcutOverride, Qt::Key_Slash, Qt::NoModifier, QStringLiteral("/"));
+            QApplication::sendEvent(tl->timelineCanvasWidget(), &sl_ov);
+            QKeyEvent sl_kp(QEvent::KeyPress, Qt::Key_Slash, Qt::NoModifier, QStringLiteral("/"));
+            QApplication::sendEvent(tl->timelineCanvasWidget(), &sl_kp);
+            pumpEventsMs(10);
+        }
+        CHECK(m_combo->lineEdit()->hasFocus());
+        {
+            QKeyEvent dn_ev(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+            QApplication::sendEvent(m_combo->lineEdit(), &dn_ev);
+            QKeyEvent up_ev(QEvent::KeyPress, Qt::Key_Up, Qt::NoModifier);
+            QApplication::sendEvent(m_combo->lineEdit(), &up_ev);
+            QKeyEvent esc_ev(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+            QApplication::sendEvent(m_combo->lineEdit(), &esc_ev);
+            pumpEventsMs(10);
+        }
+        CHECK(!m_combo->lineEdit()->hasFocus());
+        CHECK(tl->timelineCursorTick() == bar5);
+        CHECK(window.transportPositionTick() == bar5);
+        CHECK(m_combo->lineEdit()->text().contains(QStringLiteral("Chorus")));
+
+        // Verify 2-row Inline Marker Editor (Option E1): double-click Bar ruler, Down/Space/Right/Space/Up, Esc cancel, click outside commits
+        {
+            const int bar7_x = static_cast<int>(std::llround(static_cast<double>(midiseq::kPPQ * 24) * tl->pixelsPerTick()));
+            const QPointF ruler_pt(bar7_x + 4.0, 12.0);
+            QMouseEvent dbl_ev(QEvent::MouseButtonDblClick, ruler_pt, ruler_pt, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(tl->timelineCanvasWidget(), &dbl_ev);
+            pumpEventsMs(10);
+            CHECK(tl->isInlineMarkerEditorVisible());
+
+            auto* edit_w = tl->findChild<QLineEdit*>(QStringLiteral("markerInlineNameEdit"));
+            auto* line_cb = tl->findChild<QCheckBox*>(QStringLiteral("markerInlineLineCheck"));
+            auto* sw0 = tl->findChild<QPushButton*>(QStringLiteral("markerInlineSwatch0"));
+            auto* sw1 = tl->findChild<QPushButton*>(QStringLiteral("markerInlineSwatch1"));
+            CHECK(edit_w != nullptr && line_cb != nullptr && sw0 != nullptr && sw1 != nullptr);
+            if (edit_w && line_cb && sw0 && sw1) {
+                CHECK(edit_w->y() < line_cb->y());  // 2-row vertical layout!
+                edit_w->setText(QStringLiteral("TempDrop"));
+                QKeyEvent dn(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+                QApplication::sendEvent(edit_w, &dn);
+                CHECK(line_cb->hasFocus());
+                const bool prev_line = line_cb->isChecked();
+                QKeyEvent sp_ov(QEvent::ShortcutOverride, Qt::Key_Space, Qt::NoModifier, QStringLiteral(" "));
+                QApplication::sendEvent(line_cb, &sp_ov);
+                CHECK(sp_ov.isAccepted());
+                QKeyEvent sp(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier, QStringLiteral(" "));
+                QApplication::sendEvent(line_cb, &sp);
+                CHECK(line_cb->isChecked() != prev_line);
+                CHECK(!window.engine().isPlaying());
+                QKeyEvent rt1(QEvent::KeyPress, Qt::Key_Right, Qt::NoModifier);
+                QApplication::sendEvent(line_cb, &rt1);
+                CHECK(sw0->hasFocus());
+                QKeyEvent rt2(QEvent::KeyPress, Qt::Key_Right, Qt::NoModifier);
+                QApplication::sendEvent(sw0, &rt2);
+                CHECK(sw1->hasFocus());
+                QKeyEvent sp2(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier, QStringLiteral(" "));
+                QApplication::sendEvent(sw1, &sp2);
+                CHECK(sw1->text() == QStringLiteral("✓"));
+                QKeyEvent up(QEvent::KeyPress, Qt::Key_Up, Qt::NoModifier);
+                QApplication::sendEvent(sw1, &up);
+                CHECK(edit_w->hasFocus());
+                // Option E1: Esc cancels without creating marker
+                QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+                QApplication::sendEvent(edit_w, &esc);
+                pumpEventsMs(10);
+                CHECK(!tl->isInlineMarkerEditorVisible());
+                CHECK(window.song().findMarkerAtTick(midiseq::kPPQ * 24) == nullptr);
+
+                // Re-open with double-click and click outside to commit!
+                QMouseEvent dbl_ev2(QEvent::MouseButtonDblClick, ruler_pt, ruler_pt, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(tl->timelineCanvasWidget(), &dbl_ev2);
+                pumpEventsMs(10);
+                CHECK(tl->isInlineMarkerEditorVisible());
+                edit_w->setText(QStringLiteral("Bridge"));
+                const QPointF outside_pt(10.0, 220.0);
+                QMouseEvent out_press(QEvent::MouseButtonPress, outside_pt, outside_pt, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(tl->timelineCanvasWidget(), &out_press);
+                pumpEventsMs(10);
+                CHECK(!tl->isInlineMarkerEditorVisible());
+                const auto* m_bridge = window.song().findMarkerAtTick(midiseq::kPPQ * 24);
+                CHECK(m_bridge != nullptr && m_bridge->name == "Bridge");
+            }
+        }
+
+        // Shift+Right on Bar ruler creates full-track time-range selection spanning ALL visual rows
+        tl->setTimelineCursorOnRuler(true, bar1);
+        CHECK(tl->handleTimelineKeyInput(Qt::Key_Right, Qt::ShiftModifier));
+        CHECK(tl->hasTimelineRangeSelection());
+
+        // Delete on Bar ruler (after Esc clears range selection) removes pure vertical line at Bar 3
+        CHECK(tl->handleTimelineKeyInput(Qt::Key_Escape, Qt::NoModifier));
+        CHECK(!tl->hasTimelineRangeSelection());
+        tl->setTimelineCursorOnRuler(true, bar3);
+        CHECK(tl->handleTimelineKeyInput(Qt::Key_Delete, Qt::NoModifier));
+        CHECK(window.song().findMarkerAtTick(bar3) == nullptr);
+
+        // Clean up markers
+        window.song().markers.clear();
+        tl->refreshMarkerCombo();
+        tl->setTimelineCursorOnRuler(false, 0);
+    }
+
+    // Batch 2 regression: P1-5 dynamic recompile debounce + P1-6 MIDI Clock default OFF & QSettings round-trip
+    {
+        window.engine().stop();
+        pumpEventsMs(20);
+        CHECK(window.currentRecompileDebounceMs() == 20);
+        window.engine().play();
+        pumpEventsMs(20);
+        CHECK(window.currentRecompileDebounceMs() == 70);
+        window.engine().stop();
+        pumpEventsMs(20);
+        CHECK(window.currentRecompileDebounceMs() == 20);
+
+        const bool orig_clock = window.sendMidiClockEnabled();
+        QTemporaryDir clk_tmp;
+        CHECK(clk_tmp.isValid());
+        {
+            QSettings empty_clk(clk_tmp.filePath(QStringLiteral("empty_clk.ini")), QSettings::IniFormat);
+            window.loadMidiClockSettings(empty_clk);
+            CHECK(!window.sendMidiClockEnabled());
+            CHECK(!window.sendClockAction()->isChecked());
+        }
+        {
+            QSettings rt_clk(clk_tmp.filePath(QStringLiteral("rt_clk.ini")), QSettings::IniFormat);
+            window.setSendMidiClock(true, false);
+            CHECK(window.sendMidiClockEnabled());
+            CHECK(window.sendClockAction()->isChecked());
+            window.saveMidiClockSettings(rt_clk);
+            window.setSendMidiClock(false, false);
+            CHECK(!window.sendMidiClockEnabled());
+            window.loadMidiClockSettings(rt_clk);
+            CHECK(window.sendMidiClockEnabled());
+            CHECK(window.sendClockAction()->isChecked());
+        }
+        window.setSendMidiClock(orig_clock, false);
+    }
+
+    // HybridSynths IPC v1.1 mock-QLocalServer integration test (Flow C + Stop Gate + Panic + Settings)
+    {
+        QTemporaryDir sock_dir;
+        CHECK(sock_dir.isValid());
+        const QString sock_path = sock_dir.filePath(QStringLiteral("control.sock"));
+        qputenv("HYBRIDSYNTHS_CONTROL_SOCK", sock_path.toLocal8Bit());
+
+        QLocalServer server;
+        QLocalServer::removeServer(sock_path);
+        CHECK(server.listen(sock_path));
+
+        bool delay_apply = false;
+        QLocalSocket* held_apply_sock = nullptr;
+        QString next_apply_mode = QStringLiteral("ok_ready");
+        QString last_cmd;
+
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            while (QLocalSocket* conn = server.nextPendingConnection()) {
+                auto buf = std::make_shared<QByteArray>();
+                QObject::connect(conn, &QLocalSocket::readyRead, conn, [&, conn, buf]() {
+                    buf->append(conn->readAll());
+                    const int nl = buf->indexOf('\n');
+                    if (nl < 0) return;
+                    const QByteArray raw_line = buf->left(nl);
+                    const QJsonObject req = QJsonDocument::fromJson(raw_line).object();
+                    const QString cmd = req.value(QStringLiteral("cmd")).toString();
+                    last_cmd = cmd;
+                    QJsonObject resp;
+                    if (cmd == QStringLiteral("ping")) {
+                        resp[QStringLiteral("ok")] = true;
+                        resp[QStringLiteral("running")] = true;
+                        resp[QStringLiteral("starting")] = false;
+                        resp[QStringLiteral("restarting")] = false;
+                        resp[QStringLiteral("clientName")] = QStringLiteral("HybridSynths");
+                        resp[QStringLiteral("alsaPort")] = QStringLiteral("128:0");
+                        resp[QStringLiteral("instances")] = 2;
+                        resp[QStringLiteral("engines")] = QJsonArray{QStringLiteral("syxg100"), QStringLiteral("vst3")};
+                    } else if (cmd == QStringLiteral("ensure_running")) {
+                        resp[QStringLiteral("ok")] = true;
+                        resp[QStringLiteral("running")] = true;
+                        resp[QStringLiteral("clientName")] = QStringLiteral("HybridSynths");
+                        resp[QStringLiteral("alsaPort")] = QStringLiteral("128:0");
+                    } else if (cmd == QStringLiteral("dump_state")) {
+                        resp[QStringLiteral("ok")] = true;
+                        resp[QStringLiteral("running")] = true;
+                        resp[QStringLiteral("state")] = QJsonObject{{QStringLiteral("instances"), 2}, {QStringLiteral("outputGain"), 0.9}};
+                    } else if (cmd == QStringLiteral("apply_state")) {
+                        if (delay_apply) {
+                            held_apply_sock = conn;
+                            return;
+                        }
+                        if (next_apply_mode == QStringLiteral("busy")) {
+                            resp[QStringLiteral("ok")] = false;
+                            resp[QStringLiteral("code")] = QStringLiteral("BUSY");
+                            resp[QStringLiteral("error")] = QStringLiteral("Busy");
+                        } else if (next_apply_mode == QStringLiteral("engine_failed")) {
+                            resp[QStringLiteral("ok")] = false;
+                            resp[QStringLiteral("code")] = QStringLiteral("ENGINE_FAILED");
+                            resp[QStringLiteral("error")] = QStringLiteral("Crashed");
+                        } else if (next_apply_mode == QStringLiteral("vst_warn")) {
+                            resp[QStringLiteral("ok")] = true;
+                            resp[QStringLiteral("restarted")] = true;
+                            resp[QStringLiteral("alsaPort")] = QStringLiteral("129:0");
+                            resp[QStringLiteral("hasVstAsyncLoad")] = true;
+                            resp[QStringLiteral("vstReady")] = false;
+                            resp[QStringLiteral("vstErrors")] = QJsonArray{QStringLiteral("inst 1 timeout")};
+                        } else {
+                            resp[QStringLiteral("ok")] = true;
+                            resp[QStringLiteral("restarted")] = false;
+                            resp[QStringLiteral("alsaPort")] = QStringLiteral("128:0");
+                            resp[QStringLiteral("hasVstAsyncLoad")] = false;
+                            resp[QStringLiteral("vstReady")] = true;
+                            resp[QStringLiteral("vstErrors")] = QJsonArray{};
+                        }
+                    }
+                    QByteArray out = QJsonDocument(resp).toJson(QJsonDocument::Compact);
+                    out.append('\n');
+                    conn->write(out);
+                    conn->flush();
+                    conn->disconnectFromServer();
+                });
+            }
+        });
+
+        auto* client = window.hybridSynthsClient();
+        CHECK(client != nullptr);
+        {
+            bool got = false;
+            midiseq::gui::HybridSynthsClient::PingResult pr;
+            client->ping([&](const auto& r) { pr = r; got = true; });
+            pumpEventsMs(50);
+            CHECK(got && pr.ok && pr.running && !pr.starting && pr.instances == 2);
+        }
+        {
+            bool got = false;
+            midiseq::gui::HybridSynthsClient::DumpStateResult dr;
+            client->dumpState(true, [&](const auto& r) { dr = r; got = true; });
+            pumpEventsMs(50);
+            CHECK(got && dr.ok && dr.state_json.find("\"instances\":2") != std::string::npos);
+        }
+        {
+            next_apply_mode = QStringLiteral("vst_warn");
+            bool got = false;
+            midiseq::gui::HybridSynthsClient::ApplyStateResult ar;
+            client->applyState(R"({"instances":2})", QStringLiteral("test.msq.json"), true,
+                               [&](const auto& r) { ar = r; got = true; });
+            pumpEventsMs(50);
+            CHECK(got && ar.ok && ar.restarted && !ar.vst_ready && ar.vst_errors.size() == 1);
+        }
+        {
+            next_apply_mode = QStringLiteral("busy");
+            bool got = false;
+            midiseq::gui::HybridSynthsClient::ApplyStateResult ar;
+            client->applyState(R"({"instances":2})", QStringLiteral("test.msq.json"), true,
+                               [&](const auto& r) { ar = r; got = true; });
+            pumpEventsMs(50);
+            CHECK(got && !ar.ok && ar.code == QStringLiteral("BUSY"));
+        }
+        {
+            next_apply_mode = QStringLiteral("engine_failed");
+            bool got = false;
+            midiseq::gui::HybridSynthsClient::ApplyStateResult ar;
+            client->applyState(R"({"instances":2})", QStringLiteral("test.msq.json"), true,
+                               [&](const auto& r) { ar = r; got = true; });
+            pumpEventsMs(50);
+            CHECK(got && !ar.ok && ar.code == QStringLiteral("ENGINE_FAILED"));
+        }
+
+        // Flow C Stop Gate + Panic escape valve
+        {
+            const bool orig_restore = window.hybridSynthsAutoRestoreEnabled();
+            window.setHybridSynthsAutoRestore(true, false);
+            delay_apply = true;
+            held_apply_sock = nullptr;
+            midiseq::Song hs_song = window.song();
+            hs_song.setHybridSynthsStateJson(R"({"instances":2})");
+            hs_song.clearStartupSysEx();
+            window.applyLoadedSong(std::move(hs_song), QStringLiteral("/tmp/hs_test.msq.json"), true);
+            CHECK(window.isHybridSynthsRestoring());
+            window.togglePlayPause();
+            pumpEventsMs(40);
+            CHECK(!window.engine().isPlaying());
+            CHECK(last_cmd == QStringLiteral("apply_state"));
+            // Panic cancels in-flight restore and unlocks Play immediately
+            window.panicAction()->trigger();
+            pumpEventsMs(20);
+            CHECK(!window.isHybridSynthsRestoring());
+            if (held_apply_sock) {
+                held_apply_sock->abort();
+                held_apply_sock = nullptr;
+            }
+            delay_apply = false;
+            next_apply_mode = QStringLiteral("ok_ready");
+            window.setHybridSynthsAutoRestore(orig_restore, false);
+        }
+
+        // Flow C normal ok+vstReady immediately unlocks Play (no 800 ms wait)
+        {
+            const bool orig_restore = window.hybridSynthsAutoRestoreEnabled();
+            window.setHybridSynthsAutoRestore(true, false);
+            midiseq::Song hs_song = window.song();
+            hs_song.setHybridSynthsStateJson(R"({"instances":2})");
+            hs_song.clearStartupSysEx();
+            window.applyLoadedSong(std::move(hs_song), QStringLiteral("/tmp/hs_test_ok.msq.json"), true);
+            pumpEventsMs(60);
+            CHECK(!window.isHybridSynthsRestoring());
+            window.togglePlayPause();
+            pumpEventsMs(20);
+            CHECK(window.engine().isPlaying());
+            window.engine().stop();
+            pumpEventsMs(20);
+            window.setHybridSynthsAutoRestore(orig_restore, false);
+        }
+
+        // Settings persistence round-trip on temp INI (user config untouched)
+        {
+            const bool orig_dump = window.hybridSynthsAutoDumpEnabled();
+            const bool orig_rest = window.hybridSynthsAutoRestoreEnabled();
+            QTemporaryDir ini_tmp;
+            CHECK(ini_tmp.isValid());
+            QSettings empty_hs(ini_tmp.filePath(QStringLiteral("empty_hs.ini")), QSettings::IniFormat);
+            window.loadHybridSynthsSettings(empty_hs);
+            CHECK(window.hybridSynthsAutoDumpEnabled());
+            CHECK(window.hybridSynthsAutoRestoreEnabled());
+
+            QSettings rt_hs(ini_tmp.filePath(QStringLiteral("rt_hs.ini")), QSettings::IniFormat);
+            window.setHybridSynthsAutoDump(false, false);
+            window.setHybridSynthsAutoRestore(false, false);
+            window.saveHybridSynthsSettings(rt_hs);
+            window.setHybridSynthsAutoDump(true, false);
+            window.setHybridSynthsAutoRestore(true, false);
+            window.loadHybridSynthsSettings(rt_hs);
+            CHECK(!window.hybridSynthsAutoDumpEnabled());
+            CHECK(!window.hybridSynthsAutoRestoreEnabled());
+
+            window.setHybridSynthsAutoDump(orig_dump, false);
+            window.setHybridSynthsAutoRestore(orig_rest, false);
+        }
+
+        server.close();
+        QLocalServer::removeServer(sock_path);
+        qunsetenv("HYBRIDSYNTHS_CONTROL_SOCK");
     }
 
     if (g_failures == 0) {

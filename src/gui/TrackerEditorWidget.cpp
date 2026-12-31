@@ -352,7 +352,7 @@ TrackerEditorWidget::TrackerEditorWidget(Song& song,
     oct_spin_ = new QSpinBox(bar_parent);
     oct_spin_->setRange(1, 7);
     oct_spin_->setValue(base_octave_);
-    oct_spin_->setToolTip(QStringLiteral("Base octave for QWERTY keyboard note entry (F1-F7, [ / ])"));
+    oct_spin_->setToolTip(QStringLiteral("Base octave for single-octave QWERTY note entry: Z,S,X,D,C,V,G,B,H,N,J,M ([ / ] : -/+Oct, F1-F7: Oct 1-7)"));
     bar->addWidget(oct_spin_);
 
     bar->addWidget(new QLabel(QStringLiteral("Step:"), bar_parent));
@@ -420,7 +420,7 @@ TrackerEditorWidget::TrackerEditorWidget(Song& song,
     root->addWidget(toolbar_scroll);
 
     auto* hint = new QLabel(
-        QStringLiteral("Keys: Z-M / Q-I (2 oct) | ` or = : OFF | Del: Clear | Shift+Arrows: Select | Ctrl+Up/Dn: Delay | Alt+Up/Dn: Semi | F1-F7: Oct"),
+        QStringLiteral("Keys: Z,S,X,D,C,V,G,B,H,N,J,M (1 oct) | [ / ]: -/+Oct | F1-F7: Oct | ` or = : OFF | Del: Clear | Shift+Arrows: Select | Ctrl+Up/Dn: Delay | Alt+Up/Dn: Semi"),
         this);
     hint->setMinimumWidth(0);
     hint->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -826,7 +826,7 @@ void TrackerEditorWidget::commitEdit(MidiBlock before, const MidiBlock& after, c
 
 int TrackerEditorWidget::qwertyKeyToSemitoneOffset(int qt_key) noexcept {
     switch (qt_key) {
-        // Lower octave (base_octave)
+        // Unified single-octave entry (Scheme Q2: C..B). Use [ / ] or F1-F7 to change octave.
         case Qt::Key_Z: return 0;   // C
         case Qt::Key_S: return 1;   // C#
         case Qt::Key_X: return 2;   // D
@@ -839,21 +839,6 @@ int TrackerEditorWidget::qwertyKeyToSemitoneOffset(int qt_key) noexcept {
         case Qt::Key_N: return 9;   // A
         case Qt::Key_J: return 10;  // A#
         case Qt::Key_M: return 11;  // B
-
-        // Upper octave (base_octave + 1)
-        case Qt::Key_Q: return 12;  // C+1
-        case Qt::Key_2: return 13;  // C#+1
-        case Qt::Key_W: return 14;  // D+1
-        case Qt::Key_3: return 15;  // D#+1
-        case Qt::Key_E: return 16;  // E+1
-        case Qt::Key_R: return 17;  // F+1
-        case Qt::Key_5: return 18;  // F#+1
-        case Qt::Key_T: return 19;  // G+1
-        case Qt::Key_6: return 20;  // G#+1
-        case Qt::Key_Y: return 21;  // A+1
-        case Qt::Key_7: return 22;  // A#+1
-        case Qt::Key_U: return 23;  // B+1
-        case Qt::Key_I: return 24;  // C+2
         default: return -1;
     }
 }

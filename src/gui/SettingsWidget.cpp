@@ -217,7 +217,30 @@ void SettingsWidget::buildUi() {
     count_in_combo_->setToolTip(QStringLiteral(
         "Count-in pre-roll bars before recording starts when Rec (Live) is armed (requires Metronome Audio or Ch10 HH)"));
     gen_form->addRow(QStringLiteral("Rec Count-In:"), count_in_combo_);
+
+    hs_auto_dump_check_ = new QCheckBox(
+        QStringLiteral("Auto-dump HybridSynths state on Save Project"), gen_group);
+    hs_auto_dump_check_->setObjectName(QStringLiteral("settingsHsAutoDumpCheck"));
+    hs_auto_dump_check_->setChecked(true);
+    hs_auto_dump_check_->setToolTip(QStringLiteral(
+        "When connected to HybridSynths / MIDI In, automatically snapshot its full state into .msq.json on Save/Save As "
+        "(offline saves always preserve existing stored state)."));
+    gen_form->addRow(QString(), hs_auto_dump_check_);
+
+    hs_auto_restore_check_ = new QCheckBox(
+        QStringLiteral("Auto-launch && restore HybridSynths on Open Project"), gen_group);
+    hs_auto_restore_check_->setObjectName(QStringLiteral("settingsHsAutoRestoreCheck"));
+    hs_auto_restore_check_->setChecked(true);
+    hs_auto_restore_check_->setToolTip(QStringLiteral(
+        "When opening a project containing hybridsynths_state, automatically launch HybridSynths (with --no-autostart if stopped), "
+        "restore its state, and exclusively connect MIDI Out."));
+    gen_form->addRow(QString(), hs_auto_restore_check_);
     root->addWidget(gen_group);
+
+    connect(hs_auto_dump_check_, &QCheckBox::toggled,
+            this, &SettingsWidget::hybridSynthsAutoDumpChanged);
+    connect(hs_auto_restore_check_, &QCheckBox::toggled,
+            this, &SettingsWidget::hybridSynthsAutoRestoreChanged);
 
     connect(count_in_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this](int) {
@@ -305,11 +328,16 @@ void SettingsWidget::buildUi() {
         QStringLiteral("settingsTracksTrackerFontSpin"),
         QStringLiteral("Font size for the Melody Tracker editor in Tracks"),
         TrackerEditorWidget::kMinFontPx, TrackerEditorWidget::kMaxFontPx, tracks_box);
+    marker_font_spin_ = makeFontSpinBox(
+        QStringLiteral("settingsMarkerFontSpin"),
+        QStringLiteral("Font size for Clip Timeline Bar ruler Marker labels and Marker search dropdown"),
+        TrackTimelineWidget::kMinMarkerFontPx, TrackTimelineWidget::kMaxMarkerFontPx, tracks_box);
     tracks_form->addRow(QStringLiteral("Tracks Table Font:"), tracks_table_font_spin_);
     tracks_form->addRow(QStringLiteral("Clip Timeline Zoom:"), timeline_zoom_combo_);
     tracks_form->addRow(QStringLiteral("Clip Library Font:"), clip_lib_font_spin_);
     tracks_form->addRow(QStringLiteral("Melody Piano Roll Zoom:"), tracks_pr_zoom_combo_);
     tracks_form->addRow(QStringLiteral("Melody Tracker Font:"), tracks_tracker_font_spin_);
+    tracks_form->addRow(QStringLiteral("Marker Font:"), marker_font_spin_);
     fz_grid->addWidget(tracks_box, 1);
 
     // Blocks & Shared column
@@ -382,6 +410,12 @@ void SettingsWidget::buildUi() {
             this, [this](int v) {
                 if (timeline_ && timeline_->melodyTrackerEditor()) {
                     timeline_->melodyTrackerEditor()->setFontSizePx(v, true);
+                }
+            });
+    connect(marker_font_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, [this](int v) {
+                if (timeline_) {
+                    timeline_->setMarkerFontSizePx(v, true);
                 }
             });
     connect(block_pool_font_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
@@ -466,6 +500,26 @@ void SettingsWidget::buildUi() {
     dim_row->addWidget(spotlight_dim_slider_);
     dim_row->addWidget(spotlight_dim_spin_);
     dim_row->addStretch(1);
+    auto* marker_op_row = new QHBoxLayout();
+    marker_op_row->setSpacing(8);
+    marker_fill_opacity_slider_ = new QSlider(Qt::Horizontal, theme_group);
+    marker_fill_opacity_slider_->setObjectName(QStringLiteral("settingsMarkerFillOpacitySlider"));
+    marker_fill_opacity_slider_->setRange(UiThemeManager::kMinMarkerFillOpacityPct,
+                                            UiThemeManager::kMaxMarkerFillOpacityPct);
+    marker_fill_opacity_slider_->setMaximumWidth(180);
+    marker_fill_opacity_slider_->setToolTip(
+        QStringLiteral("Adjust Marker color fill opacity (10%-100%) for both Song Overview and Clip Timeline Bar ruler"));
+    marker_fill_opacity_spin_ = new QSpinBox(theme_group);
+    marker_fill_opacity_spin_->setObjectName(QStringLiteral("settingsMarkerFillOpacitySpin"));
+    marker_fill_opacity_spin_->setRange(UiThemeManager::kMinMarkerFillOpacityPct,
+                                          UiThemeManager::kMaxMarkerFillOpacityPct);
+    marker_fill_opacity_spin_->setSuffix(QStringLiteral("%"));
+    marker_fill_opacity_spin_->setMaximumWidth(74);
+    marker_fill_opacity_spin_->setToolTip(
+        QStringLiteral("Marker color fill opacity percentage (10%-100%) for Song Overview and Clip Timeline Bar ruler"));
+    marker_op_row->addWidget(marker_fill_opacity_slider_);
+    marker_op_row->addWidget(marker_fill_opacity_spin_);
+    marker_op_row->addStretch(1);
     focus_accent_color_btn_ = new QPushButton(theme_group);
     focus_accent_color_btn_->setObjectName(QStringLiteral("settingsFocusAccentColorBtn"));
     focus_accent_color_btn_->setMaximumWidth(140);
@@ -481,6 +535,7 @@ void SettingsWidget::buildUi() {
     theme_form->addRow(QStringLiteral("Overview Box Thickness:"), overview_box_width_spin_);
     theme_form->addRow(QStringLiteral("Overview Clips:"), overview_show_clips_check_);
     theme_form->addRow(QStringLiteral("Spotlight Dim:"), dim_row);
+    theme_form->addRow(QStringLiteral("Marker Fill Opacity:"), marker_op_row);
     theme_form->addRow(QStringLiteral("Active / Focus Accent:"), focus_accent_color_btn_);
     theme_form->addRow(QStringLiteral("Selection Background:"), selection_bg_color_btn_);
     theme_vbox->addLayout(theme_form);
@@ -545,6 +600,14 @@ void SettingsWidget::buildUi() {
             this, [](int pct) {
                 UiThemeManager::instance().setSpotlightDimPercent(pct, true);
             });
+    connect(marker_fill_opacity_slider_, &QSlider::valueChanged,
+            this, [](int pct) {
+                UiThemeManager::instance().setMarkerFillOpacityPercent(pct, true);
+            });
+    connect(marker_fill_opacity_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, [](int pct) {
+                UiThemeManager::instance().setMarkerFillOpacityPercent(pct, true);
+            });
     connect(focus_accent_color_btn_, &QPushButton::clicked, this, [this] {
         pickColorForButton(QStringLiteral("Active / Focus Accent Color"),
                            UiThemeManager::instance().focusAccentColor(),
@@ -593,6 +656,14 @@ void SettingsWidget::updateColorButtons() {
         QSignalBlocker sb(spotlight_dim_spin_);
         spotlight_dim_spin_->setValue(theme.spotlightDimPercent());
     }
+    if (marker_fill_opacity_slider_) {
+        QSignalBlocker sb(marker_fill_opacity_slider_);
+        marker_fill_opacity_slider_->setValue(theme.markerFillOpacityPercent());
+    }
+    if (marker_fill_opacity_spin_) {
+        QSignalBlocker sb(marker_fill_opacity_spin_);
+        marker_fill_opacity_spin_->setValue(theme.markerFillOpacityPercent());
+    }
 }
 
 void SettingsWidget::resetFontsAndZoom() {
@@ -600,6 +671,7 @@ void SettingsWidget::resetFontsAndZoom() {
         timeline_->resetTrackTableFontSize(true);
         timeline_->resetZoom(true);
         timeline_->setDrawerFontSizePx(TrackTimelineWidget::kDefaultDrawerFontPx, true);
+        timeline_->resetMarkerFontSize(true);
         if (timeline_->melodyPianoRoll()) {
             timeline_->melodyPianoRoll()->resetZoom(true);
         }
@@ -654,6 +726,20 @@ void SettingsWidget::setCountInBars(int bars) {
     }
 }
 
+void SettingsWidget::setHybridSynthsAutoDump(bool enabled) {
+    if (hs_auto_dump_check_) {
+        QSignalBlocker sb(hs_auto_dump_check_);
+        hs_auto_dump_check_->setChecked(enabled);
+    }
+}
+
+void SettingsWidget::setHybridSynthsAutoRestore(bool enabled) {
+    if (hs_auto_restore_check_) {
+        QSignalBlocker sb(hs_auto_restore_check_);
+        hs_auto_restore_check_->setChecked(enabled);
+    }
+}
+
 void SettingsWidget::syncFromWidgets() {
     if (tooltip_delay_spin_) {
         QSignalBlocker sb(tooltip_delay_spin_);
@@ -683,6 +769,10 @@ void SettingsWidget::syncFromWidgets() {
         if (timeline_->melodyTrackerEditor() && tracks_tracker_font_spin_) {
             QSignalBlocker sb(tracks_tracker_font_spin_);
             tracks_tracker_font_spin_->setValue(timeline_->melodyTrackerEditor()->fontSizePx());
+        }
+        if (marker_font_spin_) {
+            QSignalBlocker sb(marker_font_spin_);
+            marker_font_spin_->setValue(timeline_->markerFontSizePx());
         }
         if (timeline_->melodyEventList() && event_list_font_spin_) {
             QSignalBlocker sb(event_list_font_spin_);

@@ -20,6 +20,8 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QSlider>
 #include <QSpinBox>
@@ -147,9 +149,17 @@ int main(int argc, char* argv[]) {
     // Enter Z (C-4 = 60) at row 0 -> cursor moves by editStep=2 to row 2
     CHECK(trk->handleKeyInput(Qt::Key_Z));
     CHECK(trk->cursorRow() == 2);
-    // Enter E (E-5 = 76) at row 2 -> cursor moves to row 4
-    CHECK(trk->handleKeyInput(Qt::Key_E));
+    // Scheme Q2: upper-row keys (E, Q, 2) are NOT bound in Tracker
+    CHECK(!trk->handleKeyInput(Qt::Key_E));
+    CHECK(!trk->handleKeyInput(Qt::Key_Q));
+    CHECK(!trk->handleKeyInput(Qt::Key_2));
+    // Press ] (+Oct -> Oct 5), then C (E-5 = 76) at row 2 -> cursor moves to row 4
+    CHECK(trk->handleKeyInput(Qt::Key_BracketRight));
+    CHECK(trk->baseOctave() == 5);
+    CHECK(trk->handleKeyInput(Qt::Key_C));
     CHECK(trk->cursorRow() == 4);
+    CHECK(trk->handleKeyInput(Qt::Key_BracketLeft));
+    CHECK(trk->baseOctave() == 4);
 
     auto* fresh_blk = window.song().findBlock(fresh_id.toStdString());
     CHECK(fresh_blk != nullptr && fresh_blk->notes().size() == 2);
@@ -1592,7 +1602,7 @@ int main(int argc, char* argv[]) {
         }
         CHECK(!found_editing_label);
 
-        // 'r' key toggles Rec (Live) in Blocks Piano Roll, NOT inside Blocks Tracker
+        // Scheme Q2: 'r' is freed from Tracker note entry, so 'r' toggles Rec (Live) in BOTH Piano Roll and Tracker
         bs->setLiveRecordArmed(false);
         bs->focusPane(midiseq::gui::BlockStudioWidget::FocusPane::PianoRoll);
         pumpEventsMs(10);
@@ -1611,7 +1621,7 @@ int main(int argc, char* argv[]) {
             QKeyEvent ev(QEvent::KeyPress, Qt::Key_R, Qt::NoModifier);
             QApplication::sendEvent(bs->trackerEditor()->canvasWidget(), &ev);
         }
-        CHECK(bs->isLiveRecordArmed());  // unchanged inside Tracker
+        CHECK(!bs->isLiveRecordArmed());  // toggled OFF consistently inside Tracker
         bs->setLiveRecordArmed(false);
         if (auto* tblk = window.song().findBlock(rbid.toStdString())) {
             // Tracker's QWERTY note entry may have inserted a note for 'R' (F+1); reset before Step Input
@@ -2197,6 +2207,241 @@ int main(int argc, char* argv[]) {
         CHECK(window.asyncCompiler().jobsSubmitted() > submitted_before);
         CHECK(window.song().lastCompileStats().total_cache_hits > 0);
         bs->selectBlock(pbid);
+        bs->deleteSelectedBlockProgrammatic();
+        window.flushPendingRecompile();
+    }
+
+    // 8g. Piano Roll Scheme A+A1 (cursor on start cell direct 2-digit len + arrow auto-commit),
+    //     Unified Scheme Q2 single-octave QWERTY entry + [ / ] + Oct spinbox + Follow checkbox
+    {
+        window.openBlockStudio(QString());
+        const QString q2bid = bs->createNewBlockProgrammatic(QStringLiteral("Q2PR"));
+        bs->selectBlock(q2bid);
+        auto* q2_pr = bs->pianoRoll();
+        CHECK(q2_pr != nullptr);
+        auto* q2_blk = window.song().findBlock(q2bid.toStdString());
+        CHECK(q2_blk != nullptr);
+        if (q2_pr && q2_blk) {
+            q2_blk->clearNotes();
+            q2_blk->length_ticks = midiseq::kPPQ * 16;
+            q2_pr->setSnapGridTicks(midiseq::kPPQ / 4);  // 240t step
+            q2_pr->refreshFromBlock();
+
+            // Verify exact 12-key Q2 parity between Tracker & Piano Roll
+            const int q2_keys[12] = {
+                Qt::Key_Z, Qt::Key_S, Qt::Key_X, Qt::Key_D, Qt::Key_C, Qt::Key_V,
+                Qt::Key_G, Qt::Key_B, Qt::Key_H, Qt::Key_N, Qt::Key_J, Qt::Key_M
+            };
+            for (int i = 0; i < 12; ++i) {
+                CHECK(midiseq::gui::TrackerEditorWidget::qwertyKeyToSemitoneOffset(q2_keys[i]) == i);
+                CHECK(midiseq::gui::PianoRollWidget::qwertyKeyToSemitoneOffset(q2_keys[i]) == i);
+            }
+            const int unmapped_keys[] = {
+                Qt::Key_Q, Qt::Key_W, Qt::Key_E, Qt::Key_R, Qt::Key_T, Qt::Key_Y, Qt::Key_U, Qt::Key_I,
+                Qt::Key_2, Qt::Key_3, Qt::Key_5, Qt::Key_6, Qt::Key_7
+            };
+            for (int uk : unmapped_keys) {
+                CHECK(midiseq::gui::TrackerEditorWidget::qwertyKeyToSemitoneOffset(uk) == -1);
+                CHECK(midiseq::gui::PianoRollWidget::qwertyKeyToSemitoneOffset(uk) == -1);
+            }
+
+            // Toolbar Oct spinbox & Follow checkbox exist with tooltips
+            auto* oct_spin = q2_pr->findChild<QSpinBox*>(QStringLiteral("pianoRollOctSpin"));
+            auto* follow_cb = q2_pr->findChild<QCheckBox*>(QStringLiteral("pianoRollFollowNoteCheck"));
+            CHECK(oct_spin != nullptr && !oct_spin->toolTip().isEmpty());
+            CHECK(follow_cb != nullptr && !follow_cb->toolTip().isEmpty());
+            CHECK(oct_spin && oct_spin->value() == 4);
+            CHECK(follow_cb && follow_cb->isChecked());
+
+            // Temporarily turn off Remember Note Length for predictable 240t insertion
+            const bool saved_mem = midiseq::gui::PianoRollWidget::rememberLastNoteLength();
+            midiseq::gui::PianoRollWidget::setRememberLastNoteLength(false, false);
+
+            // Q2 entry: Z inserts C4 (60); ] -> Oct 5; C inserts E5 (76); [ -> Oct 4
+            q2_pr->setKeyboardCursor(0, 60);
+            CHECK(q2_pr->handleKeyInput(Qt::Key_Z, Qt::NoModifier));
+            CHECK(q2_blk->notes().size() == 1);
+            CHECK(q2_blk->notes().back().pitch == 60);
+            CHECK(q2_blk->notes().back().duration_tick == 240);
+            const uint64_t nid_c4 = q2_blk->notes().back().id;
+
+            // Scheme A: cursor sits on newly inserted C4 start cell -> press 1, 2, Enter => 12*240=2880t
+            const int u_before = window.undoStack()->count();
+            CHECK(q2_pr->handleKeyInput(Qt::Key_1, Qt::NoModifier));
+            CHECK(q2_pr->handleKeyInput(Qt::Key_2, Qt::NoModifier));
+            CHECK(q2_pr->lengthInputBuffer() == QStringLiteral("12"));
+            CHECK(q2_blk->notes().size() == 1);  // No duplicate note!
+            CHECK(q2_pr->handleKeyInput(Qt::Key_Return, Qt::NoModifier));
+            CHECK(q2_pr->lengthInputBuffer().isEmpty());
+            CHECK(q2_blk->findNote(nid_c4)->duration_tick == 2880);
+            CHECK(window.undoStack()->count() == u_before + 1);
+
+            // Scheme A1: cursor on start cell -> type 8 -> press Right arrow => auto-commits 1920t AND moves right!
+            q2_pr->setKeyboardCursor(0, 60);
+            CHECK(q2_pr->handleKeyInput(Qt::Key_8, Qt::NoModifier));
+            CHECK(q2_pr->lengthInputBuffer() == QStringLiteral("8"));
+            CHECK(q2_pr->handleKeyInput(Qt::Key_Right, Qt::NoModifier));
+            CHECK(q2_pr->lengthInputBuffer().isEmpty());
+            CHECK(q2_blk->findNote(nid_c4)->duration_tick == 1920);
+            CHECK(q2_pr->cursorTick() == 240);
+
+            // Cursor on middle of long note (tick 480, pitch 60) -> top-row 2 still inserts a new note!
+            q2_pr->setKeyboardCursor(480, 60);
+            CHECK(q2_pr->handleKeyInput(Qt::Key_2, Qt::NoModifier));
+            CHECK(q2_pr->lengthInputBuffer().isEmpty());
+            CHECK(q2_blk->notes().size() == 2);
+
+            // Cursor on start cell -> type 6 -> Esc cancels without changing note
+            q2_pr->setKeyboardCursor(0, 60);
+            CHECK(q2_pr->handleKeyInput(Qt::Key_6, Qt::NoModifier));
+            CHECK(q2_pr->handleKeyInput(Qt::Key_Escape, Qt::NoModifier));
+            CHECK(q2_pr->lengthInputBuffer().isEmpty());
+            CHECK(q2_blk->findNote(nid_c4)->duration_tick == 1920);
+
+            // +Oct (]) and -Oct ([) + C5/E5 check
+            q2_pr->setKeyboardCursor(960, 60);
+            CHECK(q2_pr->handleKeyInput(Qt::Key_BracketRight, Qt::NoModifier));
+            CHECK(q2_pr->baseOctave() == 5);
+            CHECK(oct_spin && oct_spin->value() == 5);
+            CHECK(q2_pr->handleKeyInput(Qt::Key_C, Qt::NoModifier));
+            CHECK(q2_blk->notes().back().pitch == 76);  // E5
+            CHECK(q2_pr->handleKeyInput(Qt::Key_BracketLeft, Qt::NoModifier));
+            CHECK(q2_pr->baseOctave() == 4);
+
+            // Follow checkbox controls vertical viewport scrolling on octave change & note entry
+            QScrollArea* sa = nullptr;
+            for (auto* a : q2_pr->findChildren<QScrollArea*>()) {
+                if (a->widget() == q2_pr->canvasWidget()) { sa = a; break; }
+            }
+            CHECK(sa != nullptr);
+            if (sa && sa->verticalScrollBar() && sa->verticalScrollBar()->maximum() > 0) {
+                q2_pr->setFollowNoteOnInput(true);
+                q2_pr->setBaseOctave(1);
+                pumpEventsMs(5);
+                const int v_oct1 = sa->verticalScrollBar()->value();
+                q2_pr->setBaseOctave(7);
+                pumpEventsMs(5);
+                const int v_oct7 = sa->verticalScrollBar()->value();
+                CHECK(v_oct7 < v_oct1);  // Higher pitch = smaller vertical scroll value
+
+                q2_pr->setFollowNoteOnInput(false);
+                q2_pr->setBaseOctave(1);
+                pumpEventsMs(5);
+                CHECK(sa->verticalScrollBar()->value() == v_oct7);  // Did NOT scroll!
+                q2_pr->setFollowNoteOnInput(true);
+            }
+
+            midiseq::gui::PianoRollWidget::setRememberLastNoteLength(saved_mem, false);
+        }
+        bs->selectBlock(q2bid);
+        bs->deleteSelectedBlockProgrammatic();
+        window.flushPendingRecompile();
+    }
+
+    // 8h. Piano Roll Navigate-Mode +/- (Option 1 + Option V2 + Shift+Arrows multi-select + Undo merge)
+    {
+        window.openBlockStudio(QString());
+        const QString vbid = bs->createNewBlockProgrammatic(QStringLiteral("NVEL"));
+        bs->selectBlock(vbid);
+        auto* vpr = bs->pianoRoll();
+        auto* vblk = window.song().findBlock(vbid.toStdString());
+        CHECK(vpr != nullptr && vblk != nullptr);
+        if (vpr && vblk) {
+            vblk->clearNotes();
+            vblk->length_ticks = midiseq::kPPQ * 16;
+            vpr->setSnapGridTicks(midiseq::kPPQ / 4);  // 240t step
+            vpr->setControllerLaneMode(midiseq::gui::ControllerLaneMode::Velocity);
+            const uint64_t n1 = vblk->addNote(0, 960, 60, 100, 0, 0);
+            const uint64_t n2 = vblk->addNote(480, 480, 64, 90, 0, 0);
+            vpr->refreshFromBlock();
+            CHECK(!vpr->isNoteEditMode());
+
+            // Empty cell & middle of long note: +/- returns false and changes nothing
+            vpr->setKeyboardCursor(1920, 72);
+            CHECK(!vpr->handleKeyInput(Qt::Key_Plus, Qt::KeypadModifier));
+            vpr->setKeyboardCursor(240, 60);  // middle of n1 (starts at 0, dur 960)
+            CHECK(!vpr->handleKeyInput(Qt::Key_Plus, Qt::KeypadModifier));
+            CHECK(vblk->findNote(n1)->velocity == 100);
+
+            // Start cell (0, 60): Keypad +, main +, =, Shift+Keypad - merge into 1 Undo step!
+            vpr->setKeyboardCursor(0, 60);
+            const int u0 = window.undoStack()->count();
+            CHECK(vpr->handleKeyInput(Qt::Key_Plus, Qt::KeypadModifier));   // 100 -> 108
+            CHECK(vpr->handleKeyInput(Qt::Key_Plus, Qt::NoModifier));       // 108 -> 116
+            CHECK(vpr->handleKeyInput(Qt::Key_Equal, Qt::NoModifier));      // 116 -> 124
+            CHECK(vpr->handleKeyInput(Qt::Key_Minus, Qt::KeypadModifier | Qt::ShiftModifier));  // 124 -> 123
+            CHECK(vblk->findNote(n1)->velocity == 123);
+            CHECK(window.undoStack()->count() == u0 + 1);
+            window.undoStack()->undo();
+            CHECK(vblk->findNote(n1)->velocity == 100);
+            window.undoStack()->redo();
+            CHECK(vblk->findNote(n1)->velocity == 123);
+
+            // Scheme A1 continuity: type '6' on start cell, then Keypad + auto-commits length (1440t) AND raises velocity
+            vpr->setKeyboardCursor(0, 60);
+            CHECK(vpr->handleKeyInput(Qt::Key_6, Qt::NoModifier));
+            CHECK(vpr->lengthInputBuffer() == QStringLiteral("6"));
+            CHECK(vpr->handleKeyInput(Qt::Key_Minus, Qt::KeypadModifier));
+            CHECK(vpr->lengthInputBuffer().isEmpty());
+            CHECK(vblk->findNote(n1)->duration_tick == 1440);
+            CHECK(vblk->findNote(n1)->velocity == 115);
+
+            // Option V2: CC 74 lane on single note start cell (default 64 -> +8 = 72 -> -8 = 64)
+            vpr->setControllerLaneMode(midiseq::gui::ControllerLaneMode::ControlChange, 74);
+            vpr->setKeyboardCursor(0, 60);
+            CHECK(vpr->handleKeyInput(Qt::Key_Plus, Qt::KeypadModifier));
+            CHECK(vblk->hasCC(74));
+            CHECK(vblk->ccEvents().back().value == 72);
+            CHECK(vpr->handleKeyInput(Qt::Key_Minus, Qt::KeypadModifier));
+            CHECK(vblk->ccEvents().back().value == 64);
+
+            // Option V2: PitchBend lane on single note start cell (0 -> +512 -> -64 = 448)
+            vpr->setControllerLaneMode(midiseq::gui::ControllerLaneMode::PitchBend);
+            vpr->setKeyboardCursor(0, 60);
+            CHECK(vpr->handleKeyInput(Qt::Key_Plus, Qt::KeypadModifier));
+            CHECK(vblk->hasPitchBend());
+            CHECK(vblk->pitchBendEvents().back().value == 512);
+            CHECK(vpr->handleKeyInput(Qt::Key_Minus, Qt::KeypadModifier | Qt::ShiftModifier));
+            CHECK(vblk->pitchBendEvents().back().value == 448);
+
+            // Un-locked Shift+Arrows multi-select (NO Enter!): adjusts BOTH n1 and n2
+            vpr->setControllerLaneMode(midiseq::gui::ControllerLaneMode::Velocity);
+            vpr->setRangeSelection(0, 60, 480, 64);
+            CHECK(!vpr->isNoteEditMode());
+            CHECK(vpr->hasRangeSelection());
+            const int v1_b = vblk->findNote(n1)->velocity;
+            const int v2_b = vblk->findNote(n2)->velocity;
+            CHECK(vpr->handleKeyInput(Qt::Key_Plus, Qt::KeypadModifier));
+            CHECK(vblk->findNote(n1)->velocity == v1_b + 8);
+            CHECK(vblk->findNote(n2)->velocity == v2_b + 8);
+
+            // Multi-select CC 74 (adjusts BOTH tick 0 and tick 480)
+            vpr->setControllerLaneMode(midiseq::gui::ControllerLaneMode::ControlChange, 74);
+            vpr->setRangeSelection(0, 60, 480, 64);
+            CHECK(vpr->handleKeyInput(Qt::Key_Plus, Qt::KeypadModifier));
+            int cc74_at_0 = -1;
+            int cc74_at_480 = -1;
+            for (const auto& ev : vblk->ccEvents()) {
+                if (ev.cc_number == 74 && ev.tick == 0) cc74_at_0 = ev.value;
+                if (ev.cc_number == 74 && ev.tick == 480) cc74_at_480 = ev.value;
+            }
+            CHECK(cc74_at_0 == 72 && cc74_at_480 == 72);
+
+            // Multi-select PitchBend (adjusts BOTH tick 0 and tick 480)
+            vpr->setControllerLaneMode(midiseq::gui::ControllerLaneMode::PitchBend);
+            vpr->setRangeSelection(0, 60, 480, 64);
+            CHECK(vpr->handleKeyInput(Qt::Key_Plus, Qt::KeypadModifier));
+            int pb_at_0 = -99999;
+            int pb_at_480 = -99999;
+            for (const auto& ev : vblk->pitchBendEvents()) {
+                if (ev.tick == 0) pb_at_0 = ev.value;
+                if (ev.tick == 480) pb_at_480 = ev.value;
+            }
+            CHECK(pb_at_0 == 960 && pb_at_480 == 960);
+
+            vpr->clearRangeSelection();
+        }
+        bs->selectBlock(vbid);
         bs->deleteSelectedBlockProgrammatic();
         window.flushPendingRecompile();
     }

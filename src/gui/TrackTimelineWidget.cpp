@@ -4,6 +4,7 @@
 #include "EventListWidget.hpp"
 #include "GlobalAutomationWidget.hpp"
 #include "PianoRollWidget.hpp"
+#include "ScrollableToolbar.hpp"
 #include "SongOverviewWidget.hpp"
 #include "TrackerEditorWidget.hpp"
 #include "UiThemeManager.hpp"
@@ -29,6 +30,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QListWidget>
 #include <QMenu>
 #include <QMimeData>
@@ -43,6 +45,10 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
+#include <QSortFilterProxyModel>
+#include <QStandardItem>
+#include <QStandardItemModel>
+#include <QStyledItemDelegate>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
@@ -106,6 +112,156 @@ enum DrawerFilter {
     DrawerFilterBlock,
     DrawerFilterAlg,
     DrawerFilterMelody,
+};
+
+constexpr std::array<uint32_t, 6> kMarkerPresetColors = {
+    0xFFB74D,  // Amber
+    0x4DD0E1,  // Cyan
+    0x66BB6A,  // Green
+    0xEF5350,  // Coral
+    0xAB47BC,  // Violet
+    0xECEFF1,  // White
+};
+constexpr std::array<const char*, 6> kMarkerPresetColorNames = {
+    "Amber", "Cyan", "Green", "Coral", "Violet", "White"
+};
+
+class MarkerFilterProxyModel final : public QSortFilterProxyModel {
+public:
+    explicit MarkerFilterProxyModel(QObject* parent = nullptr)
+        : QSortFilterProxyModel(parent) {
+        setFilterCaseSensitivity(Qt::CaseInsensitive);
+        setDynamicSortFilter(false);
+    }
+
+    void setSearchFilter(const QString& text) {
+        filter_text_ = text.trimmed();
+        invalidate();
+        sort(0, Qt::AscendingOrder);
+    }
+
+protected:
+    bool filterAcceptsRow(int source_row, const QModelIndex& source_parent) const override {
+        if (filter_text_.isEmpty()) {
+            return true;
+        }
+        const QModelIndex idx = sourceModel()->index(source_row, 0, source_parent);
+        const QString display = idx.data(Qt::DisplayRole).toString();
+        const QString pure_name = idx.data(Qt::UserRole + 2).toString();
+        return display.contains(filter_text_, Qt::CaseInsensitive) ||
+               pure_name.contains(filter_text_, Qt::CaseInsensitive);
+    }
+
+    bool lessThan(const QModelIndex& source_left, const QModelIndex& source_right) const override {
+        if (!filter_text_.isEmpty()) {
+            auto rankFor = [this](const QModelIndex& idx) -> int {
+                const QString pure_name = idx.data(Qt::UserRole + 2).toString();
+                if (pure_name.startsWith(filter_text_, Qt::CaseInsensitive)) {
+                    return 0;
+                }
+                const QString display = idx.data(Qt::DisplayRole).toString();
+                if (display.startsWith(filter_text_, Qt::CaseInsensitive)) {
+                    return 1;
+                }
+                return 2;
+            };
+            const int rl = rankFor(source_left);
+            const int rr = rankFor(source_right);
+            if (rl != rr) {
+                return rl < rr;
+            }
+        }
+        const Tick tl = source_left.data(Qt::UserRole + 1).toLongLong();
+        const Tick tr = source_right.data(Qt::UserRole + 1).toLongLong();
+        return tl < tr;
+    }
+
+private:
+    QString filter_text_;
+};
+
+class MarkerSearchComboBox final : public QComboBox {
+public:
+    std::function<void()> on_show_popup;
+    std::function<void()> on_hide_popup;
+    std::function<bool(QKeyEvent*)> on_key_press;
+
+    explicit MarkerSearchComboBox(QWidget* parent = nullptr) : QComboBox(parent) {}
+
+    void showPopup() override {
+        if (on_show_popup) {
+            on_show_popup();
+        }
+    }
+
+    void hidePopup() override {
+        if (on_hide_popup) {
+            on_hide_popup();
+        }
+    }
+
+protected:
+    void keyPressEvent(QKeyEvent* ev) override {
+        if (on_key_press && on_key_press(ev)) {
+            return;
+        }
+        QComboBox::keyPressEvent(ev);
+    }
+};
+
+class MarkerPopupItemDelegate final : public QStyledItemDelegate {
+public:
+    explicit MarkerPopupItemDelegate(QObject* parent = nullptr) : QStyledItemDelegate(parent) {}
+
+    void setActiveRow(int row) { active_row_ = row; }
+    int activeRow() const noexcept { return active_row_; }
+
+    void paint(QPainter* p, const QStyleOptionViewItem& opt, const QModelIndex& idx) const override {
+        p->save();
+        p->setRenderHint(QPainter::Antialiasing, false);
+        const bool is_active = (idx.row() == active_row_);
+        const bool is_hover = (opt.state & QStyle::State_MouseOver) != 0;
+
+        if (is_active) {
+            const QRect box = opt.rect.adjusted(1, 1, -1, -1);
+            p->fillRect(box, QColor(37, 99, 166));
+            p->setPen(QPen(QColor(255, 213, 79), 1.5));
+            p->setBrush(Qt::NoBrush);
+            p->drawRect(box.adjusted(0, 0, -1, -1));
+        } else if (is_hover) {
+            p->fillRect(opt.rect, QColor(38, 56, 77));
+        } else {
+            p->fillRect(opt.rect, QColor(30, 38, 48));
+        }
+
+        int tx = opt.rect.left() + 6;
+        const QVariant deco = idx.data(Qt::DecorationRole);
+        if (deco.canConvert<QIcon>()) {
+            const QIcon icon = deco.value<QIcon>();
+            const int sz = 10;
+            icon.paint(p, tx, opt.rect.top() + (opt.rect.height() - sz) / 2, sz, sz);
+            tx += sz + 6;
+        }
+
+        QFont f = opt.font;
+        f.setBold(is_active);
+        p->setFont(f);
+        p->setPen(is_active ? QColor(255, 255, 255)
+                            : (is_hover ? QColor(240, 244, 248) : QColor(220, 228, 238)));
+        const int avail_w = std::max(8, opt.rect.right() - tx - 6);
+        const QString elided = QFontMetrics(f).elidedText(
+            idx.data(Qt::DisplayRole).toString(), Qt::ElideRight, avail_w);
+        p->drawText(tx, opt.rect.top(), avail_w, opt.rect.height(),
+                    Qt::AlignLeft | Qt::AlignVCenter, elided);
+        p->restore();
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem& opt, const QModelIndex&) const override {
+        return QSize(opt.rect.width(), std::max(24, opt.fontMetrics.height() + 8));
+    }
+
+private:
+    int active_row_ = 0;
 };
 
 }  // namespace
@@ -176,7 +332,7 @@ public:
                            ? owner_->timeline_scroll_->viewport()->width()
                            : 600;
         const int rows = std::max<int>(kNumChannels, static_cast<int>(owner_->visual_rows_.size()));
-        const int h = kRulerHeight + rows * owner_->trackRowHeight();
+        const int h = owner_->rulerHeightPx() + rows * owner_->trackRowHeight();
         return {std::max({600, vw, w}), h};
     }
 
@@ -241,7 +397,7 @@ protected:
                 for (Tick t = snap_start; t <= max_tick; t += snap) {
                     if (t % kBarTicks == 0) continue;
                     const int x = tickToX(t);
-                    p.drawLine(x, kRulerHeight, x, h);
+                    p.drawLine(x, owner_->rulerHeightPx(), x, h);
                 }
             }
         }
@@ -249,7 +405,7 @@ protected:
         const Tick bar_start = (min_tick / kBarTicks) * kBarTicks;
         for (Tick t = bar_start; t <= max_tick; t += kBarTicks) {
             const int x = tickToX(t);
-            p.drawLine(x, kRulerHeight, x, h);
+            p.drawLine(x, owner_->rulerHeightPx(), x, h);
         }
 
         // 3a. Collapsed sub-lane clip indicator strips on Main row bottom edge
@@ -374,6 +530,23 @@ protected:
             p.drawText(rect.adjusted(5, 0, -4, 0), Qt::AlignLeft | Qt::AlignVCenter, label);
         }
 
+        // 3b. Full-height Marker & Vertical Divider guide lines (controlled independently per Marker)
+        if (!owner_->song_.markers.empty()) {
+            for (const auto& m : owner_->song_.markers) {
+                if (!m.show_vertical_line) continue;
+                const int mx = tickToX(m.tick);
+                QColor mc = (m.color_rgb != 0)
+                                ? QColor((m.color_rgb >> 16) & 0xFF,
+                                         (m.color_rgb >> 8) & 0xFF,
+                                         m.color_rgb & 0xFF)
+                                : (m.name.empty() ? QColor(77, 208, 225) : QColor(255, 183, 77));
+                mc.setAlpha(m.name.empty() ? 195 : 210);
+                p.setPen(QPen(mc, m.name.empty() ? 1.5 : 1.5,
+                              m.name.empty() ? Qt::DashLine : Qt::SolidLine));
+                p.drawLine(mx, owner_->rulerHeightPx(), mx, h);
+            }
+        }
+
         // 3c. Range marquee + Keyboard cursor box (Navigate / NumericInput / ClipMove)
         if (has_range && !owner_->visual_rows_.empty()) {
             const int max_vr = static_cast<int>(owner_->visual_rows_.size()) - 1;
@@ -393,7 +566,7 @@ protected:
             }
             p.drawRect(mrect.adjusted(0, 0, -1, -1));
         }
-        if (!owner_->visual_rows_.empty()) {
+        if (!owner_->visual_rows_.empty() && !owner_->tl_cursor_on_ruler_) {
             const int cvrow = std::clamp(owner_->tl_cursor_vrow_, 0,
                                          static_cast<int>(owner_->visual_rows_.size()) - 1);
             const Tick cstep = owner_->timelineKbdStepTicks();
@@ -443,14 +616,22 @@ protected:
             }
         }
 
-        // 5. Sticky top bar ruler (pinned to vertical scroll offset so it aligns with TrackTable header)
-        p.fillRect(0, ruler_y, w, kRulerHeight, QColor(24, 28, 34));
+        // 5. Sticky top bar ruler (Layout M1: dynamic height >= 28px, pinned to vertical scroll offset)
+        const int rh = owner_->rulerHeightPx();
+        p.fillRect(0, ruler_y, w, rh, QColor(24, 28, 34));
         if (owner_->song_.loop_range_enabled &&
             owner_->song_.loop_end_tick > owner_->song_.loop_start_tick) {
             const int lx1 = tickToX(owner_->song_.loop_start_tick);
             const int lx2 = tickToX(owner_->song_.loop_end_tick);
             p.fillRect(lx1, ruler_y, std::max(2, lx2 - lx1), 6, QColor(46, 204, 113));
-            p.fillRect(lx1, ruler_y + 6, std::max(2, lx2 - lx1), kRulerHeight - 6, QColor(46, 204, 113, 36));
+            p.fillRect(lx1, ruler_y + 6, std::max(2, lx2 - lx1), rh - 6, QColor(46, 204, 113, 36));
+        }
+        if (has_range) {
+            const int rx1 = tickToX(r_lo_t);
+            const int rx2 = tickToX(r_hi_t);
+            QColor rcol = accent;
+            rcol.setAlpha(72);
+            p.fillRect(rx1, ruler_y, std::max(4, rx2 - rx1), rh - 1, rcol);
         }
 
         QFont rf = p.font();
@@ -463,19 +644,99 @@ protected:
             for (Tick t = 0; t <= max_tick; t += pos_grid) {
                 if (t % kBarTicks == 0) continue;
                 const int x = tickToX(t);
-                p.drawLine(x, ruler_y + kRulerHeight - 7, x, ruler_y + kRulerHeight);
+                p.drawLine(x, ruler_y + rh - 7, x, ruler_y + rh);
             }
         }
         for (Tick t = 0; t <= max_tick; t += kBarTicks) {
             const int x = tickToX(t);
             const int bar_num = static_cast<int>(t / kBarTicks) + 1;
             p.setPen(QColor(150, 162, 178));
-            p.drawLine(x, ruler_y + 6, x, ruler_y + kRulerHeight);
+            p.drawLine(x, ruler_y + 6, x, ruler_y + rh);
             p.setPen(QColor(224, 230, 238));
-            p.drawText(x + 4, ruler_y + kRulerHeight - 8, QString::number(bar_num));
+            p.drawText(x + 4, ruler_y + rh - 4, QString::number(bar_num));
         }
+
+        // 5b. Markers & Vertical Line diamonds inside top half of ruler (Scheme MF1 + Extend B2)
+        if (!owner_->song_.markers.empty()) {
+            QFont mf = p.font();
+            mf.setPixelSize(owner_->markerFontSizePx());
+            mf.setBold(true);
+            p.setFont(mf);
+            const QFontMetrics mfm(mf);
+            const int pill_h = std::clamp(mfm.height() + 3, 13, std::max(13, rh - 13));
+            const bool extend_pills = owner_->showMarkerExtend();
+            for (size_t mi = 0; mi < owner_->song_.markers.size(); ++mi) {
+                const auto& m = owner_->song_.markers[mi];
+                const int mx = tickToX(m.tick);
+                QColor mc = (m.color_rgb != 0)
+                                ? QColor((m.color_rgb >> 16) & 0xFF,
+                                         (m.color_rgb >> 8) & 0xFF,
+                                         m.color_rgb & 0xFF)
+                                : (m.name.empty() ? QColor(77, 208, 225) : QColor(255, 183, 77));
+                if (m.name.empty()) {
+                    p.setPen(Qt::NoPen);
+                    p.setBrush(mc);
+                    QPolygon dmd;
+                    dmd << QPoint(mx, ruler_y) << QPoint(mx + 4, ruler_y + 4)
+                        << QPoint(mx, ruler_y + 8) << QPoint(mx - 4, ruler_y + 4);
+                    p.drawPolygon(dmd);
+                } else {
+                    const QString txt = QString::fromStdString(m.name);
+                    int next_mx = w - 1;
+                    bool has_next_named = false;
+                    for (size_t mj = mi + 1; mj < owner_->song_.markers.size(); ++mj) {
+                        if (!owner_->song_.markers[mj].name.empty()) {
+                            next_mx = tickToX(owner_->song_.markers[mj].tick);
+                            has_next_named = true;
+                            break;
+                        }
+                    }
+                    int pill_w = 14;
+                    if (extend_pills) {
+                        pill_w = std::max(14, next_mx - mx - (has_next_named ? 1 : 0));
+                    } else {
+                        int max_pill_w = mfm.horizontalAdvance(txt) + 10;
+                        if (has_next_named) {
+                            max_pill_w = std::min(max_pill_w, std::max(16, next_mx - mx - 2));
+                        }
+                        pill_w = std::max(14, max_pill_w);
+                    }
+                    const QRect pill(mx, ruler_y + 1, pill_w, pill_h);
+                    const int fill_a = UiThemeManager::instance().markerFillAlpha();
+                    QColor pill_bg = mc;
+                    pill_bg.setAlpha(fill_a);
+                    p.fillRect(pill, pill_bg);
+                    QColor top_edge = mc;
+                    top_edge.setAlpha(std::clamp(std::max(fill_a, 215), 0, 255));
+                    p.fillRect(pill.x(), pill.y(), pill.width(), 2, top_edge);
+                    const double a = static_cast<double>(fill_a) / 255.0;
+                    const int br = static_cast<int>(std::llround(24.0 * (1.0 - a) + mc.red() * a));
+                    const int bg = static_cast<int>(std::llround(28.0 * (1.0 - a) + mc.green() * a));
+                    const int bb = static_cast<int>(std::llround(34.0 * (1.0 - a) + mc.blue() * a));
+                    const int blended_lum = (br * 299 + bg * 587 + bb * 114) / 1000;
+                    p.setPen(blended_lum > 145 ? QColor(20, 24, 30) : QColor(248, 250, 252));
+                    const QString elided = mfm.elidedText(txt, Qt::ElideRight, std::max(6, pill_w - 6));
+                    p.drawText(pill.adjusted(3, 0, -2, 0), Qt::AlignLeft | Qt::AlignVCenter, elided);
+                }
+            }
+        }
+
+        // 5c. Scheme K1: Keyboard control box on Bar ruler
+        if (owner_->tl_cursor_on_ruler_) {
+            const Tick cstep = owner_->timelineKbdStepTicks();
+            const int rcx = tickToX(owner_->tl_cursor_tick_);
+            const int rcw = std::max(28, static_cast<int>(std::llround(static_cast<double>(cstep) * ppt)));
+            const QRect rcrect(rcx, ruler_y + 1, rcw, rh - 2);
+            const bool focused = hasFocus();
+            QColor r_fill(255, 213, 79, focused ? 54 : 24);
+            QColor r_edge(255, 213, 79, focused ? 255 : 150);
+            p.fillRect(rcrect, r_fill);
+            p.setPen(QPen(r_edge, 2));
+            p.drawRect(rcrect.adjusted(0, 0, -1, -1));
+        }
+
         p.setPen(QColor(82, 92, 108));
-        p.drawLine(0, ruler_y + kRulerHeight - 1, w, ruler_y + kRulerHeight - 1);
+        p.drawLine(0, ruler_y + rh - 1, w, ruler_y + rh - 1);
 
         // 6. Always-visible red Position line + sticky ruler marker triangle
         if (owner_->playhead_tick_ >= 0) {
@@ -540,18 +801,42 @@ protected:
         const int mx = static_cast<int>(ev->position().x());
         const int my = static_cast<int>(ev->position().y());
 
-        // Ruler click: seek/scrub Position using Bar resolution setting
+        // Ruler interaction: Left=Scrub Pos, Shift+Left=Full-Track Time Range Select, Right=Marker Menu
         const int ruler_y = (owner_->timeline_scroll_ && owner_->timeline_scroll_->verticalScrollBar())
                                 ? owner_->timeline_scroll_->verticalScrollBar()->value()
                                 : 0;
-        if (my < ruler_y + kRulerHeight) {
+        if (my < ruler_y + owner_->rulerHeightPx()) {
+            const Tick bar_tick = owner_->snapTick(xToTick(mx));
+            if (ev->button() == Qt::RightButton) {
+                owner_->tl_cursor_on_ruler_ = true;
+                owner_->tl_cursor_tick_ = bar_tick;
+                owner_->syncMarkerComboToCursor();
+                update();
+                owner_->showRulerContextMenu(bar_tick, ev->globalPosition().toPoint());
+                return;
+            }
             if (ev->button() == Qt::LeftButton) {
+                if ((ev->modifiers() & Qt::ShiftModifier) != 0) {
+                    const int max_vr = std::max(0, static_cast<int>(owner_->visual_rows_.size()) - 1);
+                    owner_->tl_cursor_on_ruler_ = true;
+                    owner_->tl_has_range_sel_ = true;
+                    owner_->tl_sel_anchor_tick_ = bar_tick;
+                    owner_->tl_sel_anchor_vrow_ = 0;
+                    owner_->tl_cursor_tick_ = bar_tick;
+                    owner_->tl_cursor_vrow_ = max_vr;
+                    owner_->syncMarkerComboToCursor();
+                    drag_mode_ = DragMode::SelectRulerRange;
+                    update();
+                    return;
+                }
+                owner_->tl_cursor_on_ruler_ = false;
                 drag_mode_ = DragMode::ScrubRuler;
                 const Tick seek_tick = owner_->snapPositionTick(xToTick(mx));
                 emit owner_->seekRequested(seek_tick);
             }
             return;
         }
+        owner_->tl_cursor_on_ruler_ = false;
 
         const int vrow = std::clamp(yToVisualRow(my), 0, std::max(0, static_cast<int>(owner_->visual_rows_.size()) - 1));
         const auto vr = owner_->visual_rows_[static_cast<size_t>(vrow)];
@@ -659,13 +944,22 @@ protected:
             emit owner_->seekRequested(owner_->snapPositionTick(xToTick(mx)));
             return;
         }
+        if (drag_mode_ == DragMode::SelectRulerRange) {
+            const int max_vr = std::max(0, static_cast<int>(owner_->visual_rows_.size()) - 1);
+            owner_->tl_cursor_tick_ = owner_->snapTick(xToTick(mx));
+            owner_->tl_cursor_vrow_ = max_vr;
+            owner_->tl_sel_anchor_vrow_ = 0;
+            owner_->syncMarkerComboToCursor();
+            update();
+            return;
+        }
 
         if (drag_mode_ == DragMode::None) {
             const int ruler_y = (owner_->timeline_scroll_ && owner_->timeline_scroll_->verticalScrollBar())
                                     ? owner_->timeline_scroll_->verticalScrollBar()->value()
                                     : 0;
             bool on_edge = false;
-            const uint64_t hid = (my >= ruler_y + kRulerHeight) ? hitTestClip(mx, my, on_edge) : 0;
+            const uint64_t hid = (my >= ruler_y + owner_->rulerHeightPx()) ? hitTestClip(mx, my, on_edge) : 0;
             setCursor((hid != 0 && on_edge) ? Qt::SizeHorCursor : Qt::ArrowCursor);
             return;
         }
@@ -726,6 +1020,7 @@ protected:
             return;
         }
         if (drag_mode_ == DragMode::ScrubRuler ||
+            drag_mode_ == DragMode::SelectRulerRange ||
             drag_mode_ == DragMode::EmptyPending ||
             drag_mode_ == DragMode::MarqueeSelect) {
             drag_mode_ = DragMode::None;
@@ -755,14 +1050,23 @@ protected:
     }
 
     void mouseDoubleClickEvent(QMouseEvent* ev) override {
-        if (ev->button() != Qt::LeftButton || ev->position().y() < kRulerHeight) {
+        if (ev->button() != Qt::LeftButton) {
+            return;
+        }
+        const int mx = static_cast<int>(ev->position().x());
+        const int my = static_cast<int>(ev->position().y());
+        const int ruler_y = (owner_->timeline_scroll_ && owner_->timeline_scroll_->verticalScrollBar())
+                                ? owner_->timeline_scroll_->verticalScrollBar()->value()
+                                : 0;
+        if (my < ruler_y + owner_->rulerHeightPx()) {
+            const Tick bar_tick = owner_->snapTick(xToTick(mx));
+            owner_->setTimelineCursorOnRuler(true, bar_tick);
+            owner_->openInlineMarkerEditor(bar_tick);
+            ev->accept();
             return;
         }
         bool on_edge = false;
-        const uint64_t hit_id = hitTestClip(
-            static_cast<int>(ev->position().x()),
-            static_cast<int>(ev->position().y()),
-            on_edge);
+        const uint64_t hit_id = hitTestClip(mx, my, on_edge);
         if (hit_id != 0) {
             owner_->selectClip(hit_id);
             owner_->setMelodyPanelVisible(true);
@@ -795,7 +1099,7 @@ protected:
                      k == Qt::Key_Return || k == Qt::Key_Enter || k == Qt::Key_Escape ||
                      k == Qt::Key_Insert || k == Qt::Key_Delete || k == Qt::Key_Backspace ||
                      k == Qt::Key_Plus || k == Qt::Key_Equal || k == Qt::Key_Minus ||
-                     k == Qt::Key_C || k == Qt::Key_L || k == Qt::Key_R);
+                     k == Qt::Key_C || k == Qt::Key_L || k == Qt::Key_R || k == Qt::Key_V);
                 if (claim_keypad || claim_top_digits || claim_edit) {
                     ke->accept();
                     return true;
@@ -825,7 +1129,7 @@ protected:
     }
 
 private:
-    enum class DragMode { None, Move, Resize, ScrubRuler, EmptyPending, MarqueeSelect };
+    enum class DragMode { None, Move, Resize, ScrubRuler, SelectRulerRange, EmptyPending, MarqueeSelect };
 
     int tickToX(Tick tick) const noexcept {
         return static_cast<int>(std::llround(static_cast<double>(tick) * owner_->pixelsPerTick()));
@@ -838,11 +1142,11 @@ private:
     }
 
     int visualRowToY(int vrow) const noexcept {
-        return kRulerHeight + vrow * owner_->trackRowHeight();
+        return owner_->rulerHeightPx() + vrow * owner_->trackRowHeight();
     }
 
     int yToVisualRow(int y) const noexcept {
-        return (y - kRulerHeight) / std::max(1, owner_->trackRowHeight());
+        return (y - owner_->rulerHeightPx()) / std::max(1, owner_->trackRowHeight());
     }
 
     uint64_t hitTestClip(int mx, int my, bool& on_right_edge) const {
@@ -983,17 +1287,19 @@ void TrackTimelineWidget::buildUi() {
     global_auto_focus_frame_->hide();
     root->addWidget(global_auto_focus_frame_);
 
-    // Top Toolbar wrapped in a widget so maximizing Melody Piano Roll can hide it cleanly
-    top_bar_widget_ = new QWidget(this);
+    // Top Toolbar wrapped in ScrollableToolbar so narrow windows never clip controls
+    auto* top_scroll = new ScrollableToolbar(this);
+    top_bar_widget_ = top_scroll;
     top_bar_widget_->setMinimumWidth(0);
-    auto* bar = new QHBoxLayout(top_bar_widget_);
+    QWidget* bar_parent = top_scroll->contentWidget();
+    auto* bar = top_scroll->contentLayout();
     bar->setContentsMargins(0, 0, 0, 0);
-    snap_check_ = new QCheckBox(QStringLiteral("Snap"), top_bar_widget_);
+    snap_check_ = new QCheckBox(QStringLiteral("Snap"), bar_parent);
     snap_check_->setChecked(true);
     snap_check_->setToolTip(QStringLiteral("Enable or disable grid snapping for clip placement and movement"));
     bar->addWidget(snap_check_);
 
-    snap_combo_ = new QComboBox(top_bar_widget_);
+    snap_combo_ = new QComboBox(bar_parent);
     snap_combo_->addItem(QStringLiteral("1 Bar"), static_cast<qlonglong>(kBarTicks));
     snap_combo_->addItem(QStringLiteral("1/2 Bar"), static_cast<qlonglong>(kPPQ * 2));
     snap_combo_->addItem(QStringLiteral("1/4 Bar"), static_cast<qlonglong>(kPPQ));
@@ -1003,8 +1309,8 @@ void TrackTimelineWidget::buildUi() {
     snap_combo_->setToolTip(QStringLiteral("Timeline grid and transport step resolution (Bar / subdivision)"));
     bar->addWidget(snap_combo_);
 
-    bar->addWidget(new QLabel(QStringLiteral(" Zoom:"), top_bar_widget_));
-    zoom_combo_ = new QComboBox(top_bar_widget_);
+    bar->addWidget(new QLabel(QStringLiteral(" Zoom:"), bar_parent));
+    zoom_combo_ = new QComboBox(bar_parent);
     zoom_combo_->addItem(QStringLiteral("25%"), 0.00625);
     zoom_combo_->addItem(QStringLiteral("50%"), 0.0125);
     zoom_combo_->addItem(QStringLiteral("75%"), 0.01875);
@@ -1017,22 +1323,22 @@ void TrackTimelineWidget::buildUi() {
     bar->addWidget(zoom_combo_);
 
     bar->addSpacing(8);
-    loop_check_ = new QCheckBox(QStringLiteral("Loop(l)"), top_bar_widget_);
+    loop_check_ = new QCheckBox(QStringLiteral("Loop(l)"), bar_parent);
     loop_check_->setToolTip(QStringLiteral("Enable playback loop between Start and End bars (l)"));
     bar->addWidget(loop_check_);
-    loop_start_spin_ = new QSpinBox(top_bar_widget_);
+    loop_start_spin_ = new QSpinBox(bar_parent);
     loop_start_spin_->setObjectName(QStringLiteral("loopStartSpin"));
     loop_start_spin_->setRange(1, 999);
     loop_start_spin_->setKeyboardTracking(false);
     loop_start_spin_->setToolTip(QStringLiteral("Loop Start Bar ([ to jump, Enter to apply & return)"));
-    loop_end_spin_ = new QSpinBox(top_bar_widget_);
+    loop_end_spin_ = new QSpinBox(bar_parent);
     loop_end_spin_->setObjectName(QStringLiteral("loopEndSpin"));
     loop_end_spin_->setRange(2, 1000);
     loop_end_spin_->setValue(5);
     loop_end_spin_->setKeyboardTracking(false);
     loop_end_spin_->setToolTip(QStringLiteral("Loop End Bar (] to jump, Enter to apply & return)"));
     bar->addWidget(loop_start_spin_);
-    bar->addWidget(new QLabel(QStringLiteral("→"), top_bar_widget_));
+    bar->addWidget(new QLabel(QStringLiteral("→"), bar_parent));
     bar->addWidget(loop_end_spin_);
 
     bar->addSpacing(10);
@@ -1041,17 +1347,67 @@ void TrackTimelineWidget::buildUi() {
     transport_slot_layout_->setSpacing(4);
     bar->addLayout(transport_slot_layout_);
 
-    auto_toggle_btn_ = new QPushButton(QStringLiteral("Auto"), top_bar_widget_);
+    bar->addSpacing(10);
+    auto* marker_lbl = new QLabel(QStringLiteral("Marker(/):"), bar_parent);
+    marker_lbl->setToolTip(QStringLiteral("Press / to search and jump to a timeline Marker"));
+    bar->addWidget(marker_lbl);
+
+    marker_model_ = new QStandardItemModel(this);
+    marker_proxy_ = new MarkerFilterProxyModel(this);
+    marker_proxy_->setSourceModel(marker_model_);
+
+    auto* mcb = new MarkerSearchComboBox(bar_parent);
+    mcb->on_show_popup = [this] { toggleMarkerPopupFromArrow(); };
+    mcb->on_hide_popup = [this] { hideMarkerSearchPopup(); };
+    mcb->on_key_press = [this](QKeyEvent* ev) { return handleMarkerSearchKeyEvent(ev, false); };
+    marker_combo_ = mcb;
+    marker_combo_->setObjectName(QStringLiteral("timelineMarkerCombo"));
+    marker_combo_->setEditable(true);
+    marker_combo_->setCompleter(nullptr);
+    marker_combo_->setInsertPolicy(QComboBox::NoInsert);
+    marker_combo_->setMinimumWidth(135);
+    marker_combo_->setMaximumWidth(200);
+    marker_combo_->setModel(marker_proxy_);
+    if (auto* le = marker_combo_->lineEdit()) {
+        le->setPlaceholderText(QStringLiteral("Search Marker (/)"));
+        le->setToolTip(QStringLiteral("Search Markers by name or bar number (/). Use Up/Down + Enter or click list item to jump, Esc to cancel."));
+    }
+    marker_combo_->setToolTip(QStringLiteral("Active Marker following cursor ([Mark1, Mark2)); press / to filter and jump"));
+    bar->addWidget(marker_combo_);
+
+    marker_popup_view_ = new QListView(this);
+    marker_popup_view_->setObjectName(QStringLiteral("timelineMarkerSearchPopup"));
+    marker_popup_view_->setFrameShape(QFrame::StyledPanel);
+    marker_popup_view_->setFocusPolicy(Qt::NoFocus);
+    marker_popup_view_->setMouseTracking(true);
+    marker_popup_view_->setModel(marker_proxy_);
+    marker_popup_view_->setItemDelegate(new MarkerPopupItemDelegate(marker_popup_view_));
+    marker_popup_view_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    marker_popup_view_->setSelectionMode(QAbstractItemView::SingleSelection);
+    marker_popup_view_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    marker_popup_view_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    marker_popup_view_->setStyleSheet(QStringLiteral(
+        "QListView#timelineMarkerSearchPopup { background: #1e2630; color: #f0f4f8; "
+        "border: 1px solid #ffd54f; border-radius: 3px; padding: 2px; }"));
+    marker_popup_view_->hide();
+
+    marker_extend_check_ = new QCheckBox(QStringLiteral("Fill"), bar_parent);
+    marker_extend_check_->setObjectName(QStringLiteral("timelineMarkerExtendCheck"));
+    marker_extend_check_->setChecked(show_marker_extend_);
+    marker_extend_check_->setToolTip(QStringLiteral("Fill Marker color bands to the next Marker on both Clip Timeline and Song Overview bar rulers"));
+    bar->addWidget(marker_extend_check_);
+
+    auto_toggle_btn_ = new QPushButton(QStringLiteral("Auto"), bar_parent);
     auto_toggle_btn_->setObjectName(QStringLiteral("globalAutoToggleBtn"));
     auto_toggle_btn_->setCheckable(true);
     auto_toggle_btn_->setChecked(false);
     auto_toggle_btn_->setToolTip(QStringLiteral("Show or hide the Global Volume & Tempo automation strip"));
 
-    melody_toggle_btn_ = new QPushButton(QStringLiteral("Melody"), top_bar_widget_);
+    melody_toggle_btn_ = new QPushButton(QStringLiteral("Melody"), bar_parent);
     melody_toggle_btn_->setCheckable(true);
     melody_toggle_btn_->setChecked(true);
     melody_toggle_btn_->setToolTip(QStringLiteral("Show or hide the bottom synchronized Melody editor panel"));
-    drawer_toggle_btn_ = new QPushButton(QStringLiteral("Library"), top_bar_widget_);
+    drawer_toggle_btn_ = new QPushButton(QStringLiteral("Library"), bar_parent);
     drawer_toggle_btn_->setCheckable(true);
     drawer_toggle_btn_->setChecked(true);
     drawer_toggle_btn_->setToolTip(QStringLiteral("Show or hide the right-side Clip Library panel (Ctrl+6)"));
@@ -1098,7 +1454,7 @@ void TrackTimelineWidget::buildUi() {
     track_table_->verticalHeader()->setVisible(false);
     track_table_->verticalHeader()->setDefaultSectionSize(track_row_height_);
     track_table_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
-    track_table_->horizontalHeader()->setFixedHeight(kRulerHeight);
+    track_table_->horizontalHeader()->setFixedHeight(rulerHeightPx());
     track_table_->setSelectionBehavior(QAbstractItemView::SelectItems);
     track_table_->setSelectionMode(QAbstractItemView::SingleSelection);
     track_table_->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
@@ -1503,6 +1859,7 @@ void TrackTimelineWidget::buildUi() {
                            QStringLiteral("midiseq"), QStringLiteral("midiseq"));
         loadZoomSetting(settings);
         loadTrackTableFontSize(settings);
+        loadMarkerUiSettings(settings);
     }
     connect(timeline_scroll_->horizontalScrollBar(), &QScrollBar::valueChanged,
             this, [this] { notifyViewportChanged(); });
@@ -1513,6 +1870,53 @@ void TrackTimelineWidget::buildUi() {
             this, [this] { applyLoopRangeControls(); });
     connect(loop_end_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
             this, [this] { applyLoopRangeControls(); });
+    connect(marker_extend_check_, &QCheckBox::toggled,
+            this, [this](bool checked) { setShowMarkerExtend(checked, true); });
+    if (marker_combo_ && marker_combo_->lineEdit()) {
+        connect(marker_combo_->lineEdit(), &QLineEdit::textEdited,
+                this, [this](const QString& raw_text) {
+                    if (!marker_proxy_) return;
+                    marker_search_active_ = true;
+                    marker_typed_query_ = raw_text;
+                    setMarkerSearchFilter(raw_text);
+                    marker_has_completion_ = false;
+                    if (marker_proxy_->rowCount() > 0) {
+                        const QModelIndex top = marker_proxy_->index(0, 0);
+                        selectMarkerPopupRow(0);
+                        const QString q = raw_text.trimmed();
+                        if (!q.isEmpty()) {
+                            marker_has_completion_ = true;
+                            if (!marker_last_key_was_delete_) {
+                                const QString top_name = top.data(Qt::UserRole + 2).toString();
+                                if (top_name.startsWith(raw_text, Qt::CaseInsensitive) &&
+                                    top_name.size() > raw_text.size()) {
+                                    QLineEdit* le = marker_combo_->lineEdit();
+                                    QSignalBlocker sb(le);
+                                    le->setText(top_name);
+                                    le->setSelection(static_cast<int>(raw_text.size()),
+                                                     static_cast<int>(top_name.size() - raw_text.size()));
+                                }
+                            }
+                        }
+                        showMarkerSearchPopup();
+                    } else {
+                        hideMarkerSearchPopup();
+                    }
+                });
+    }
+    if (marker_popup_view_) {
+        connect(marker_popup_view_, &QListView::entered,
+                this, [this](const QModelIndex&) {
+                    if (marker_popup_view_ && marker_popup_view_->viewport()) {
+                        marker_popup_view_->viewport()->update();
+                    }
+                });
+        connect(marker_popup_view_, &QListView::clicked,
+                this, [this](const QModelIndex& idx) {
+                    if (!idx.isValid()) return;
+                    commitMarkerPopupSelection(idx.row());
+                });
+    }
 
     connect(drawer_toggle_btn_, &QPushButton::toggled, this, [this](bool vis) {
         drawer_panel_->setVisible(vis);
@@ -1593,6 +1997,7 @@ void TrackTimelineWidget::refreshAll() {
     updating_ = true;
     populateTrackTable();
     syncLoopRangeFromSong();
+    refreshMarkerCombo();
     populateDrawerList();
     if (song_overview_) {
         song_overview_->setKeyboardPanStepTicks(snapGridTicks());
@@ -2517,6 +2922,14 @@ void TrackTimelineWidget::focusPane(FocusPane pane) {
     if (destroying_) {
         return;
     }
+    if (marker_search_active_) {
+        marker_search_active_ = false;
+        marker_has_completion_ = false;
+        marker_typed_query_.clear();
+        setMarkerSearchFilter(QString());
+        hideMarkerSearchPopup();
+        syncMarkerComboToCursor();
+    }
     const bool prev_switching = switching_focus_;
     switching_focus_ = true;
     active_focus_pane_ = pane;
@@ -2820,7 +3233,14 @@ bool TrackTimelineWidget::eventFilter(QObject* obj, QEvent* ev) {
         if ((we->modifiers() & Qt::ControlModifier) != 0 && we->angleDelta().y() != 0) {
             const int delta = (we->angleDelta().y() > 0) ? 1 : -1;
             if ((timeline_scroll_ && obj == timeline_scroll_->viewport()) || obj == canvas_) {
-                stepZoom(delta, true);
+                const int ruler_y = (obj == canvas_ && timeline_scroll_ && timeline_scroll_->verticalScrollBar())
+                                        ? timeline_scroll_->verticalScrollBar()->value()
+                                        : 0;
+                if (we->position().y() < ruler_y + rulerHeightPx()) {
+                    setMarkerFontSizePx(marker_font_px_ + delta, true);
+                } else {
+                    stepZoom(delta, true);
+                }
                 we->accept();
                 return true;
             }
@@ -2829,6 +3249,180 @@ bool TrackTimelineWidget::eventFilter(QObject* obj, QEvent* ev) {
                 we->accept();
                 return true;
             }
+        }
+    }
+
+    // Handle click-outside to commit the inline floating Marker editor.
+    if (isInlineMarkerEditorVisible() && ev->type() == QEvent::MouseButtonPress) {
+        if (auto* w = qobject_cast<QWidget*>(obj)) {
+            if (w != marker_inline_frame_ && !marker_inline_frame_->isAncestorOf(w)) {
+                closeInlineMarkerEditor(true, false);
+            }
+        }
+    }
+
+    // Handle inline floating Marker editor controls (2-row layout, full keyboard nav, Option E1).
+    if (isInlineMarkerEditorVisible() || obj == marker_inline_edit_ ||
+        obj == marker_inline_line_check_) {
+        int row2_idx = -1;
+        if (obj == marker_inline_line_check_) {
+            row2_idx = 0;
+        } else {
+            for (int i = 0; i < static_cast<int>(marker_inline_swatches_.size()); ++i) {
+                if (marker_inline_swatches_[static_cast<size_t>(i)] == obj) {
+                    row2_idx = 1 + i;
+                    break;
+                }
+            }
+        }
+        const bool is_inline_edit = (marker_inline_edit_ && obj == marker_inline_edit_);
+        if (is_inline_edit || row2_idx >= 0) {
+            if (ev->type() == QEvent::FocusIn || ev->type() == QEvent::FocusOut) {
+                if (ev->type() == QEvent::FocusIn && row2_idx >= 0) {
+                    marker_inline_row2_idx_ = row2_idx;
+                }
+                updateInlineMarkerEditorVisuals();
+                return false;
+            }
+            if (ev->type() == QEvent::ShortcutOverride) {
+                auto* ke = static_cast<QKeyEvent*>(ev);
+                const int k = ke->key();
+                if (is_inline_edit) {
+                    if (k == Qt::Key_Down || k == Qt::Key_Return || k == Qt::Key_Enter ||
+                        k == Qt::Key_Escape || k == Qt::Key_Space) {
+                        ke->accept();
+                        return true;
+                    }
+                } else {
+                    if (k == Qt::Key_Up || k == Qt::Key_Down || k == Qt::Key_Left ||
+                        k == Qt::Key_Right || k == Qt::Key_Space || k == Qt::Key_Return ||
+                        k == Qt::Key_Enter || k == Qt::Key_Escape) {
+                        ke->accept();
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (ev->type() == QEvent::KeyPress) {
+                auto* ke = static_cast<QKeyEvent*>(ev);
+                const int k = ke->key();
+                if (k == Qt::Key_Return || k == Qt::Key_Enter) {
+                    closeInlineMarkerEditor(true, true);
+                    ke->accept();
+                    return true;
+                }
+                if (k == Qt::Key_Escape) {
+                    closeInlineMarkerEditor(false, true);
+                    ke->accept();
+                    return true;
+                }
+                if (is_inline_edit) {
+                    if (k == Qt::Key_Down) {
+                        if (QWidget* target = inlineMarkerRow2Widget(marker_inline_row2_idx_)) {
+                            target->setFocus(Qt::TabFocusReason);
+                        }
+                        updateInlineMarkerEditorVisuals();
+                        ke->accept();
+                        return true;
+                    }
+                    return false;
+                }
+                // Row 2: [Line checkbox (0), Swatches (1..6)]
+                if (k == Qt::Key_Up) {
+                    if (marker_inline_edit_) {
+                        marker_inline_edit_->setFocus(Qt::BacktabFocusReason);
+                    }
+                    updateInlineMarkerEditorVisuals();
+                    ke->accept();
+                    return true;
+                }
+                if (k == Qt::Key_Left || k == Qt::Key_Right) {
+                    const int next_idx = (row2_idx + (k == Qt::Key_Right ? 1 : 6)) % 7;
+                    marker_inline_row2_idx_ = next_idx;
+                    if (QWidget* target = inlineMarkerRow2Widget(next_idx)) {
+                        target->setFocus(Qt::TabFocusReason);
+                    }
+                    updateInlineMarkerEditorVisuals();
+                    ke->accept();
+                    return true;
+                }
+                if (k == Qt::Key_Space) {
+                    if (row2_idx == 0 && marker_inline_line_check_) {
+                        marker_inline_line_check_->toggle();
+                    } else if (row2_idx >= 1 && row2_idx <= static_cast<int>(kMarkerPresetColors.size())) {
+                        marker_inline_color_ = kMarkerPresetColors[static_cast<size_t>(row2_idx - 1)];
+                        updateInlineMarkerEditorVisuals();
+                    }
+                    ke->accept();
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+    if (obj == this && ev->type() == QEvent::Hide) {
+        hideMarkerSearchPopup();
+    }
+    // Unified single popup on Marker combo arrow click (prevents native QComboBox popup)
+    if (marker_combo_ && obj == marker_combo_ && ev->type() == QEvent::MouseButtonPress) {
+        auto* me = static_cast<QMouseEvent*>(ev);
+        const bool on_line_edit = marker_combo_->lineEdit() &&
+                                  marker_combo_->lineEdit()->geometry().contains(me->position().toPoint());
+        if (!on_line_edit) {
+            toggleMarkerPopupFromArrow();
+            me->accept();
+            return true;
+        }
+    }
+    if (marker_combo_ &&
+        (obj == marker_combo_ || obj == marker_combo_->lineEdit() || obj == marker_popup_view_)) {
+        if (ev->type() == QEvent::ShortcutOverride) {
+            auto* ke = static_cast<QKeyEvent*>(ev);
+            if (handleMarkerSearchKeyEvent(ke, true)) {
+                return true;
+            }
+        } else if (ev->type() == QEvent::KeyPress) {
+            auto* ke = static_cast<QKeyEvent*>(ev);
+            if (handleMarkerSearchKeyEvent(ke, false)) {
+                return true;
+            }
+        }
+    }
+    if (marker_combo_ && obj == marker_combo_->lineEdit()) {
+        if (ev->type() == QEvent::MouseButtonPress) {
+            if (!marker_search_active_) {
+                QWidget* fw = QApplication::focusWidget();
+                if (fw && fw != marker_combo_->lineEdit() && fw != marker_combo_) {
+                    marker_return_focus_widget_ = fw;
+                }
+                marker_search_active_ = true;
+                marker_has_completion_ = false;
+                marker_typed_query_.clear();
+                setMarkerSearchFilter(QString());
+                selectMarkerPopupRow(0);
+                showMarkerSearchPopup();
+                marker_combo_->lineEdit()->selectAll();
+            }
+            // Option C2: if already searching/completed, single-click keeps normal text caret editing (no jump).
+            return false;
+        }
+        if (ev->type() == QEvent::MouseButtonDblClick) {
+            // Option C2: double-click on completed search input confirms & jumps.
+            if (marker_search_active_ && marker_has_completion_ && marker_proxy_ &&
+                marker_proxy_->rowCount() > 0) {
+                commitMarkerPopupSelection(marker_popup_active_row_);
+                ev->accept();
+                return true;
+            }
+            return false;
+        }
+        if (ev->type() == QEvent::FocusOut) {
+            hideMarkerSearchPopup();
+            marker_search_active_ = false;
+            marker_has_completion_ = false;
+            marker_typed_query_.clear();
+            setMarkerSearchFilter(QString());
+            syncMarkerComboToCursor();
         }
     }
 
@@ -3335,7 +3929,7 @@ void TrackTimelineWidget::ensureTimelineCursorVisible() {
     const Tick step = timelineKbdStepTicks();
     const int cx = static_cast<int>(std::llround(static_cast<double>(tl_cursor_tick_) * ppt));
     const int cw = std::max(12, static_cast<int>(std::llround(static_cast<double>(step) * ppt)));
-    const int cy = kRulerHeight + tl_cursor_vrow_ * track_row_height_;
+    const int cy = rulerHeightPx() + tl_cursor_vrow_ * track_row_height_;
     timeline_scroll_->ensureVisible(cx + cw / 2, cy + track_row_height_ / 2, std::max(48, cw), track_row_height_ * 2);
 }
 
@@ -3410,6 +4004,7 @@ void TrackTimelineWidget::setTimelineCursor(Tick tick, int visual_row) {
     const auto vr = visual_rows_[static_cast<size_t>(tl_cursor_vrow_)];
     syncActiveClipToCell(vr.channel, vr.lane, tl_cursor_tick_);
     ensureTimelineCursorVisible();
+    syncMarkerComboToCursor();
     if (canvas_) {
         canvas_->update();
     }
@@ -3430,6 +4025,7 @@ void TrackTimelineWidget::moveSelectionCursorToSongTick(Tick song_tick) {
     const auto vr = visual_rows_[static_cast<size_t>(tl_cursor_vrow_)];
     syncActiveClipToCell(vr.channel, vr.lane, safe_tick);
     ensureTimelineCursorVisible();
+    syncMarkerComboToCursor();
 
     if (const auto* c = song_.findClip(selected_clip_id_);
         c && c->track == selected_track_ && c->lane == selected_lane_) {
@@ -3842,10 +4438,126 @@ bool TrackTimelineWidget::handleTimelineKeyInput(int qt_key, Qt::KeyboardModifie
     }
 
     // -----------------------------------------------------------------------
-    // Mode 3: Navigate / RangeSelect (default grid cursor)
+    // Mode 3: Navigate / RangeSelect / Scheme K1 Bar Ruler Control Box
     // -----------------------------------------------------------------------
     const bool is_home = (qt_key == Qt::Key_Home) || (keypad && qt_key == Qt::Key_7);
     const bool is_end = (qt_key == Qt::Key_End) || (keypad && qt_key == Qt::Key_1);
+    const int max_vrow = static_cast<int>(visual_rows_.size()) - 1;
+
+    if (tl_cursor_on_ruler_) {
+        if (nav_dn && !shift) {
+            tl_cursor_on_ruler_ = false;
+            tl_cursor_vrow_ = 0;
+            tl_has_range_sel_ = false;
+            setTimelineCursor(tl_cursor_tick_, 0);
+            return true;
+        }
+        if (nav_lt || nav_rt || is_home || is_end) {
+            Tick next_tick = tl_cursor_tick_;
+            if (nav_lt) {
+                next_tick = std::max<Tick>(0, tl_cursor_tick_ - step);
+            } else if (nav_rt) {
+                next_tick = tl_cursor_tick_ + step;
+            } else if (is_home) {
+                next_tick = 0;
+            } else if (is_end) {
+                const Tick total = song_.totalLengthTicks();
+                next_tick = (total > step) ? ((total - 1) / step) * step : 0;
+            }
+            if (shift) {
+                if (!tl_has_range_sel_) {
+                    tl_sel_anchor_tick_ = tl_cursor_tick_;
+                    tl_has_range_sel_ = true;
+                }
+                tl_sel_anchor_vrow_ = 0;
+                tl_cursor_vrow_ = max_vrow;
+                tl_cursor_tick_ = next_tick;
+            } else {
+                tl_has_range_sel_ = false;
+                tl_cursor_tick_ = next_tick;
+            }
+            ensureTimelineCursorVisible();
+            syncMarkerComboToCursor();
+            if (canvas_) canvas_->update();
+            return true;
+        }
+        if (qt_key == Qt::Key_Escape) {
+            if (tl_has_range_sel_) {
+                clearTimelineRangeSelection();
+                return true;
+            }
+            return false;
+        }
+        if (qt_key == Qt::Key_V) {
+            toggleVerticalLineProgrammatic(tl_cursor_tick_);
+            return true;
+        }
+        if (qt_key == Qt::Key_L) {
+            if (loop_check_) loop_check_->toggle();
+            return true;
+        }
+        if (qt_key == Qt::Key_R) {
+            if (rec_btn_) rec_btn_->toggle();
+            return true;
+        }
+        if (qt_key == Qt::Key_C) {
+            if (tl_has_range_sel_) {
+                cloneTargetClipsUnique();
+            }
+            return true;
+        }
+        if (is_del_key || is_backspace) {
+            if (tl_has_range_sel_) {
+                const auto ids = findClipsInTimelineRange();
+                tl_has_range_sel_ = false;
+                if (!ids.empty()) {
+                    auto before = song_.clips;
+                    for (uint64_t id : ids) {
+                        song_.removeClip(id);
+                        if (selected_clip_id_ == id) selected_clip_id_ = 0;
+                    }
+                    auto after = song_.clips;
+                    song_.clips = before;
+                    commitClipsEdit(std::move(before), std::move(after),
+                                    ids.size() > 1 ? QStringLiteral("Delete Selected Clips")
+                                                   : QStringLiteral("Delete Clip"));
+                } else if (canvas_) {
+                    canvas_->update();
+                }
+            } else {
+                removeMarkerAtTickProgrammatic(tl_cursor_tick_);
+            }
+            return true;
+        }
+        if (is_enter) {
+            if (tl_has_range_sel_) {
+                auto ids = findClipsInTimelineRange();
+                if (!ids.empty()) {
+                    tl_cursor_on_ruler_ = false;
+                    tl_move_before_clips_ = song_.clips;
+                    tl_move_clip_ids_ = std::move(ids);
+                    tl_move_dirty_ = false;
+                    tl_kbd_mode_ = TimelineKbdMode::ClipMove;
+                    selected_clip_id_ = tl_move_clip_ids_.front();
+                    if (canvas_) canvas_->update();
+                }
+                return true;
+            }
+            openInlineMarkerEditor(tl_cursor_tick_);
+            return true;
+        }
+        return false;
+    }
+
+    if (nav_up && !shift && tl_cursor_vrow_ == 0) {
+        tl_cursor_on_ruler_ = true;
+        tl_has_range_sel_ = false;
+        ensureTimelineCursorVisible();
+        syncMarkerComboToCursor();
+        if (canvas_) canvas_->update();
+        return true;
+    }
+
     if (nav_up || nav_dn || nav_lt || nav_rt || is_home || is_end) {
         Tick next_tick = tl_cursor_tick_;
         int next_vrow = tl_cursor_vrow_;
@@ -3863,7 +4575,6 @@ bool TrackTimelineWidget::handleTimelineKeyInput(int qt_key, Qt::KeyboardModifie
             const Tick total = song_.totalLengthTicks();
             next_tick = (total > step) ? ((total - 1) / step) * step : 0;
         }
-        const int max_vrow = static_cast<int>(visual_rows_.size()) - 1;
         next_vrow = std::clamp(next_vrow, 0, max_vrow);
         if (shift) {
             if (!tl_has_range_sel_) {
@@ -3876,6 +4587,7 @@ bool TrackTimelineWidget::handleTimelineKeyInput(int qt_key, Qt::KeyboardModifie
             const auto nvr = visual_rows_[static_cast<size_t>(next_vrow)];
             syncActiveClipToCell(nvr.channel, nvr.lane, next_tick);
             ensureTimelineCursorVisible();
+            syncMarkerComboToCursor();
             if (canvas_) canvas_->update();
         } else {
             tl_has_range_sel_ = false;
@@ -4033,6 +4745,7 @@ void TrackTimelineWidget::onUndoRedoApplied() {
     }
     populateTrackTable();
     populateDrawerList();
+    refreshMarkerCombo();
     updateActiveClipForSelectedTrack();
     refreshMelodyEditor();
     updateCanvasGeometry();
@@ -4688,6 +5401,7 @@ void TrackTimelineWidget::processRecordedMidiIn(const TimedMidiMessage& tm, bool
             step_cursor_tick_ = (insert_at + snap) % nat;
             if (melody_piano_roll_) {
                 melody_piano_roll_->setStepCursorTick(step_cursor_tick_);
+                melody_piano_roll_->followEnteredNote(insert_at, tm.msg.data1);
             }
             // Note: do NOT emit previewNoteRequested here; live MIDI Thru already sounds
             // the external keyboard key for its exact held duration.
@@ -4831,6 +5545,680 @@ void TrackTimelineWidget::finalizeActiveLiveRecording() {
                       refreshMelodyEditor();
                       if (on_block_edited_) on_block_edited_(edited_id);
                   });
+}
+
+// ===========================================================================
+// Merged Marker / Vertical Divider Line, Ruler Context Menu & Search Combo
+// ===========================================================================
+
+int TrackTimelineWidget::rulerHeightPx() const noexcept {
+    return std::max(kRulerHeight, marker_font_px_ + 18);
+}
+
+void TrackTimelineWidget::applyMarkerFontSize() {
+    if (track_table_ && track_table_->horizontalHeader()) {
+        track_table_->horizontalHeader()->setFixedHeight(rulerHeightPx());
+    }
+    if (marker_popup_view_) {
+        QFont f = marker_popup_view_->font();
+        f.setPixelSize(marker_font_px_);
+        marker_popup_view_->setFont(f);
+    }
+    updateCanvasGeometry();
+    if (canvas_) {
+        canvas_->update();
+    }
+}
+
+void TrackTimelineWidget::setMarkerFontSizePx(int px, bool persist) {
+    const int clamped = std::clamp(px, kMinMarkerFontPx, kMaxMarkerFontPx);
+    if (clamped != marker_font_px_) {
+        marker_font_px_ = clamped;
+    }
+    applyMarkerFontSize();
+    if (persist) {
+        saveMarkerUiSettings();
+    }
+}
+
+void TrackTimelineWidget::resetMarkerFontSize(bool persist) {
+    setMarkerFontSizePx(kDefaultMarkerFontPx, persist);
+}
+
+void TrackTimelineWidget::saveMarkerUiSettings() const {
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       QStringLiteral("midiseq"), QStringLiteral("midiseq"));
+    saveMarkerUiSettings(settings);
+}
+
+void TrackTimelineWidget::loadMarkerUiSettings() {
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       QStringLiteral("midiseq"), QStringLiteral("midiseq"));
+    loadMarkerUiSettings(settings);
+}
+
+void TrackTimelineWidget::saveMarkerUiSettings(QSettings& settings) const {
+    settings.setValue(QStringLiteral("ui/timeline_marker_extend_color"), show_marker_extend_);
+    settings.setValue(QStringLiteral("ui/timeline_marker_font_px"), marker_font_px_);
+}
+
+void TrackTimelineWidget::loadMarkerUiSettings(QSettings& settings) {
+    const bool has_extend = settings.contains(QStringLiteral("ui/timeline_marker_extend_color"));
+    const bool extend = has_extend
+                            ? settings.value(QStringLiteral("ui/timeline_marker_extend_color"), true).toBool()
+                            : settings.value(QStringLiteral("ui/overview_show_marker_fill"), true).toBool();
+    const int font_px = std::clamp(
+        settings.value(QStringLiteral("ui/timeline_marker_font_px"), kDefaultMarkerFontPx).toInt(),
+        kMinMarkerFontPx, kMaxMarkerFontPx);
+    setShowMarkerExtend(extend, false);
+    setMarkerFontSizePx(font_px, false);
+}
+
+void TrackTimelineWidget::setShowMarkerExtend(bool extend, bool persist) {
+    show_marker_extend_ = extend;
+    if (marker_extend_check_) {
+        QSignalBlocker sb(marker_extend_check_);
+        marker_extend_check_->setChecked(extend);
+    }
+    if (song_overview_) {
+        song_overview_->setShowMarkerRegionFill(extend);
+    }
+    if (canvas_) {
+        canvas_->update();
+    }
+    if (persist) {
+        saveMarkerUiSettings();
+    }
+}
+
+void TrackTimelineWidget::setTimelineCursorOnRuler(bool on, Tick tick) {
+    if (on && marker_search_active_) {
+        marker_search_active_ = false;
+        marker_has_completion_ = false;
+        marker_typed_query_.clear();
+        setMarkerSearchFilter(QString());
+        hideMarkerSearchPopup();
+    }
+    tl_cursor_on_ruler_ = on;
+    if (tick >= 0) {
+        const Tick step = timelineKbdStepTicks();
+        tl_cursor_tick_ = std::max<Tick>(0, (tick / step) * step);
+    }
+    ensureTimelineCursorVisible();
+    syncMarkerComboToCursor();
+    if (canvas_) {
+        canvas_->update();
+    }
+}
+
+void TrackTimelineWidget::commitMarkersEdit(std::vector<TimelineMarker> before,
+                                            std::vector<TimelineMarker> after,
+                                            const QString& description) {
+    pushSongMarkersEdit(undo_stack_, song_, std::move(before), std::move(after), description,
+                        [this] {
+                            refreshMarkerCombo();
+                            if (song_overview_) {
+                                song_overview_->refreshFromSong();
+                            }
+                            if (canvas_) {
+                                canvas_->update();
+                            }
+                        });
+}
+
+uint64_t TrackTimelineWidget::upsertMarkerProgrammatic(Tick tick,
+                                                       const QString& name,
+                                                       uint32_t color_rgb,
+                                                       bool show_vertical_line) {
+    const Tick t = std::max<Tick>(0, tick);
+    auto before = song_.markers;
+    const uint64_t id = song_.upsertMarker(t, name.trimmed().toStdString(), color_rgb, show_vertical_line);
+    auto after = song_.markers;
+    song_.markers = before;
+    commitMarkersEdit(std::move(before), std::move(after),
+                      name.trimmed().isEmpty() ? QStringLiteral("Add Vertical Line")
+                                               : QStringLiteral("Set Marker: %1").arg(name.trimmed()));
+    return id;
+}
+
+bool TrackTimelineWidget::removeMarkerAtTickProgrammatic(Tick tick) {
+    const Tick t = std::max<Tick>(0, tick);
+    if (!song_.findMarkerAtTick(t)) {
+        return false;
+    }
+    auto before = song_.markers;
+    song_.removeMarkerAtTick(t);
+    auto after = song_.markers;
+    song_.markers = before;
+    commitMarkersEdit(std::move(before), std::move(after), QStringLiteral("Delete Marker / Line"));
+    return true;
+}
+
+bool TrackTimelineWidget::toggleVerticalLineProgrammatic(Tick tick) {
+    const Tick t = std::max<Tick>(0, tick);
+    auto before = song_.markers;
+    song_.toggleVerticalLineAtTick(t, 0x4DD0E1);
+    auto after = song_.markers;
+    song_.markers = before;
+    commitMarkersEdit(std::move(before), std::move(after), QStringLiteral("Toggle Vertical Line"));
+    return true;
+}
+
+void TrackTimelineWidget::selectClipsInTimeRange(Tick start_tick, Tick end_tick_excl) {
+    if (visual_rows_.empty()) {
+        rebuildVisualRows();
+    }
+    const Tick step = timelineKbdStepTicks();
+    const Tick lo = std::max<Tick>(0, std::min(start_tick, end_tick_excl));
+    const Tick hi = std::max<Tick>(lo + step, std::max(start_tick, end_tick_excl));
+    const Tick end_cell = std::max<Tick>(lo, hi - step);
+    const int max_vr = std::max(0, static_cast<int>(visual_rows_.size()) - 1);
+    tl_sel_anchor_tick_ = lo;
+    tl_cursor_tick_ = end_cell;
+    tl_sel_anchor_vrow_ = 0;
+    tl_cursor_vrow_ = max_vr;
+    tl_has_range_sel_ = true;
+    ensureTimelineCursorVisible();
+    syncMarkerComboToCursor();
+    if (canvas_) {
+        canvas_->update();
+    }
+}
+
+void TrackTimelineWidget::refreshMarkerCombo() {
+    if (!marker_model_ || !marker_combo_) return;
+    marker_model_->clear();
+    for (const auto& m : song_.markers) {
+        if (m.name.empty()) continue;
+        const int bar_num = static_cast<int>(m.tick / kBarTicks) + 1;
+        const QString display = QStringLiteral("[%1] %2")
+                                    .arg(bar_num, 2, 10, QLatin1Char('0'))
+                                    .arg(QString::fromStdString(m.name));
+        auto* item = new QStandardItem(display);
+        item->setData(QVariant::fromValue<qulonglong>(m.id), Qt::UserRole);
+        item->setData(QVariant::fromValue<qlonglong>(m.tick), Qt::UserRole + 1);
+        item->setData(QString::fromStdString(m.name), Qt::UserRole + 2);
+        QPixmap sw(10, 10);
+        const QColor mc = (m.color_rgb != 0)
+                              ? QColor((m.color_rgb >> 16) & 0xFF,
+                                       (m.color_rgb >> 8) & 0xFF,
+                                       m.color_rgb & 0xFF)
+                              : QColor(255, 183, 77);
+        sw.fill(mc);
+        item->setIcon(QIcon(sw));
+        marker_model_->appendRow(item);
+    }
+    if (!marker_search_active_) {
+        syncMarkerComboToCursor();
+    }
+}
+
+void TrackTimelineWidget::syncMarkerComboToCursor() {
+    if (!marker_combo_ || !marker_combo_->lineEdit() || marker_search_active_) return;
+    if (marker_combo_->lineEdit()->hasFocus()) return;
+    const TimelineMarker* active = song_.findActiveNamedMarkerAtTick(tl_cursor_tick_);
+    QSignalBlocker sb(marker_combo_);
+    QSignalBlocker sbe(marker_combo_->lineEdit());
+    if (active) {
+        const int bar_num = static_cast<int>(active->tick / kBarTicks) + 1;
+        const QString display = QStringLiteral("[%1] %2")
+                                    .arg(bar_num, 2, 10, QLatin1Char('0'))
+                                    .arg(QString::fromStdString(active->name));
+        marker_combo_->lineEdit()->setText(display);
+    } else {
+        marker_combo_->lineEdit()->clear();
+    }
+}
+
+void TrackTimelineWidget::selectMarkerPopupRow(int row) {
+    if (!marker_popup_view_ || !marker_proxy_) return;
+    const int count = marker_proxy_->rowCount();
+    if (count <= 0) {
+        marker_popup_active_row_ = 0;
+        return;
+    }
+    const int clamped = std::clamp(row, 0, count - 1);
+    marker_popup_active_row_ = clamped;
+    if (auto* del = dynamic_cast<MarkerPopupItemDelegate*>(marker_popup_view_->itemDelegate())) {
+        del->setActiveRow(clamped);
+    }
+    const QModelIndex ni = marker_proxy_->index(clamped, 0);
+    if (auto* sm = marker_popup_view_->selectionModel()) {
+        sm->setCurrentIndex(ni, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    } else {
+        marker_popup_view_->setCurrentIndex(ni);
+    }
+    marker_popup_view_->scrollTo(ni, QAbstractItemView::EnsureVisible);
+    if (marker_popup_view_->viewport()) {
+        marker_popup_view_->viewport()->update();
+    }
+}
+
+void TrackTimelineWidget::toggleMarkerPopupFromArrow() {
+    if (!marker_combo_) return;
+    if (marker_popup_view_ && marker_popup_view_->isVisible()) {
+        marker_search_active_ = false;
+        marker_has_completion_ = false;
+        marker_typed_query_.clear();
+        setMarkerSearchFilter(QString());
+        hideMarkerSearchPopup();
+        syncMarkerComboToCursor();
+        return;
+    }
+    QWidget* fw = QApplication::focusWidget();
+    if (fw && fw != marker_combo_->lineEdit() && fw != marker_combo_) {
+        marker_return_focus_widget_ = fw;
+    }
+    marker_search_active_ = true;
+    marker_has_completion_ = false;
+    marker_typed_query_.clear();
+    setMarkerSearchFilter(QString());
+    int sel_row = 0;
+    if (marker_proxy_ && marker_proxy_->rowCount() > 0) {
+        if (const auto* active = song_.findActiveNamedMarkerAtTick(tl_cursor_tick_)) {
+            for (int r = 0; r < marker_proxy_->rowCount(); ++r) {
+                if (marker_proxy_->index(r, 0).data(Qt::UserRole).toULongLong() == active->id) {
+                    sel_row = r;
+                    break;
+                }
+            }
+        }
+    }
+    selectMarkerPopupRow(sel_row);
+    if (marker_combo_->lineEdit()) {
+        marker_combo_->lineEdit()->setFocus(Qt::MouseFocusReason);
+        marker_combo_->lineEdit()->selectAll();
+    }
+    showMarkerSearchPopup();
+}
+
+void TrackTimelineWidget::commitMarkerPopupSelection(int row) {
+    if (!marker_proxy_ || marker_proxy_->rowCount() <= 0) {
+        marker_search_active_ = false;
+        marker_has_completion_ = false;
+        marker_typed_query_.clear();
+        setMarkerSearchFilter(QString());
+        hideMarkerSearchPopup();
+        restoreFocusAfterMarkerSearch();
+        syncMarkerComboToCursor();
+        return;
+    }
+    const int clamped = std::clamp(row, 0, marker_proxy_->rowCount() - 1);
+    const Tick tick = marker_proxy_->index(clamped, 0).data(Qt::UserRole + 1).toLongLong();
+    marker_search_active_ = false;
+    marker_has_completion_ = false;
+    marker_typed_query_.clear();
+    setMarkerSearchFilter(QString());
+    hideMarkerSearchPopup();
+    jumpToMarkerTick(tick, true);
+}
+
+bool TrackTimelineWidget::handleMarkerSearchKeyEvent(QKeyEvent* ke, bool is_shortcut_override) {
+    if (!ke || !marker_combo_) return false;
+    const int k = ke->key();
+    if (is_shortcut_override) {
+        if (k == Qt::Key_Up || k == Qt::Key_Down || k == Qt::Key_Return ||
+            k == Qt::Key_Enter || k == Qt::Key_Escape || k == Qt::Key_Space) {
+            ke->accept();
+            return true;
+        }
+        return false;
+    }
+    marker_last_key_was_delete_ = (k == Qt::Key_Backspace || k == Qt::Key_Delete);
+    if (k == Qt::Key_Escape) {
+        marker_search_active_ = false;
+        marker_has_completion_ = false;
+        marker_typed_query_.clear();
+        setMarkerSearchFilter(QString());
+        hideMarkerSearchPopup();
+        restoreFocusAfterMarkerSearch();
+        syncMarkerComboToCursor();
+        ke->accept();
+        return true;
+    }
+    if (k == Qt::Key_Return || k == Qt::Key_Enter) {
+        commitMarkerPopupSelection(marker_popup_active_row_);
+        ke->accept();
+        return true;
+    }
+    if (k == Qt::Key_Down || k == Qt::Key_Up) {
+        if (marker_proxy_ && marker_proxy_->rowCount() > 0) {
+            const int count = marker_proxy_->rowCount();
+            marker_search_active_ = true;
+            const int next_r = (k == Qt::Key_Down)
+                                   ? ((marker_popup_active_row_ + 1) % count)
+                                   : ((marker_popup_active_row_ + count - 1) % count);
+            selectMarkerPopupRow(next_r);
+            showMarkerSearchPopup();
+            if (auto* le = marker_combo_->lineEdit()) {
+                QSignalBlocker sb(le);
+                le->setText(marker_proxy_->index(next_r, 0).data(Qt::DisplayRole).toString());
+                le->selectAll();
+            }
+            marker_has_completion_ = true;
+        }
+        ke->accept();
+        return true;
+    }
+    return false;
+}
+
+void TrackTimelineWidget::showMarkerSearchPopup() {
+    if (!marker_popup_view_ || !marker_combo_ || !marker_proxy_) return;
+    if (marker_proxy_->rowCount() <= 0) {
+        marker_popup_view_->hide();
+        return;
+    }
+    const bool has_sel = marker_popup_view_->selectionModel() &&
+                         !marker_popup_view_->selectionModel()->selectedIndexes().isEmpty();
+    if (!marker_popup_view_->currentIndex().isValid() || !has_sel) {
+        selectMarkerPopupRow(std::max(0, marker_popup_view_->currentIndex().row()));
+    }
+    const int row_h = std::max(marker_font_px_ + 10, marker_popup_view_->sizeHintForRow(0));
+    const int visible_rows = std::min(marker_proxy_->rowCount(), 8);
+    const int h = visible_rows * row_h + 6;
+    const int w = std::max(marker_combo_->width(), 220);
+    const QPoint local_pos = marker_combo_->mapTo(this, QPoint(0, marker_combo_->height()));
+    const int x = std::clamp(local_pos.x(), 2, std::max(2, width() - w - 2));
+    const int y = std::clamp(local_pos.y(), 2, std::max(2, height() - h - 2));
+    marker_popup_view_->setGeometry(x, y, w, h);
+    marker_popup_view_->show();
+    marker_popup_view_->raise();
+}
+
+void TrackTimelineWidget::hideMarkerSearchPopup() {
+    if (marker_popup_view_ && marker_popup_view_->isVisible()) {
+        marker_popup_view_->hide();
+    }
+}
+
+void TrackTimelineWidget::setMarkerSearchFilter(const QString& text) {
+    if (auto* mp = dynamic_cast<MarkerFilterProxyModel*>(marker_proxy_)) {
+        mp->setSearchFilter(text);
+    } else if (marker_proxy_) {
+        marker_proxy_->setFilterFixedString(text.trimmed());
+    }
+}
+
+void TrackTimelineWidget::focusMarkerSearchCombo() {
+    if (!marker_combo_ || !marker_combo_->lineEdit()) return;
+    QWidget* fw = QApplication::focusWidget();
+    if (fw && fw != marker_combo_->lineEdit() && fw != marker_combo_) {
+        marker_return_focus_widget_ = fw;
+    }
+    marker_search_active_ = true;
+    marker_last_key_was_delete_ = false;
+    marker_has_completion_ = false;
+    marker_typed_query_.clear();
+    setMarkerSearchFilter(QString());
+    marker_combo_->lineEdit()->clear();
+    marker_combo_->lineEdit()->setFocus(Qt::ShortcutFocusReason);
+    marker_combo_->lineEdit()->selectAll();
+    selectMarkerPopupRow(0);
+    showMarkerSearchPopup();
+}
+
+void TrackTimelineWidget::restoreFocusAfterMarkerSearch() {
+    QPointer<QWidget> target = marker_return_focus_widget_;
+    marker_return_focus_widget_.clear();
+    if (target && target->isVisible()) {
+        target->setFocus(Qt::OtherFocusReason);
+    } else if (canvas_) {
+        canvas_->setFocus(Qt::OtherFocusReason);
+    }
+}
+
+void TrackTimelineWidget::jumpToMarkerTick(Tick tick, bool restore_focus) {
+    const Tick safe_tick = std::max<Tick>(0, tick);
+    tl_cursor_tick_ = safe_tick;
+    if (!tl_cursor_on_ruler_) {
+        moveSelectionCursorToSongTick(safe_tick);
+    } else {
+        ensureTimelineCursorVisible();
+        syncMarkerComboToCursor();
+        if (canvas_) canvas_->update();
+    }
+    emit seekRequested(safe_tick);
+    if (restore_focus) {
+        restoreFocusAfterMarkerSearch();
+    }
+    syncMarkerComboToCursor();
+}
+
+QWidget* TrackTimelineWidget::inlineMarkerRow2Widget(int idx) const noexcept {
+    const int clamped = std::clamp(idx, 0, static_cast<int>(marker_inline_swatches_.size()));
+    if (clamped == 0) {
+        return marker_inline_line_check_;
+    }
+    return marker_inline_swatches_[static_cast<size_t>(clamped - 1)];
+}
+
+void TrackTimelineWidget::updateInlineMarkerEditorVisuals() {
+    if (marker_inline_line_check_) {
+        const bool focused = marker_inline_line_check_->hasFocus();
+        marker_inline_line_check_->setStyleSheet(
+            focused
+                ? QStringLiteral("QCheckBox { color: #ffd54f; font-size: 11px; font-weight: bold; "
+                                 "border: 1px solid #ffd54f; border-radius: 2px; padding: 1px 4px; }")
+                : QStringLiteral("QCheckBox { color: #dce4ee; font-size: 11px; "
+                                 "border: 1px solid transparent; border-radius: 2px; padding: 1px 4px; }"));
+    }
+    for (size_t i = 0; i < kMarkerPresetColors.size(); ++i) {
+        QPushButton* btn = marker_inline_swatches_[i];
+        if (!btn) continue;
+        const QColor c((kMarkerPresetColors[i] >> 16) & 0xFF,
+                       (kMarkerPresetColors[i] >> 8) & 0xFF,
+                       kMarkerPresetColors[i] & 0xFF);
+        const bool active = (marker_inline_color_ == kMarkerPresetColors[i]);
+        const bool focused = btn->hasFocus();
+        const int lum = (c.red() * 299 + c.green() * 587 + c.blue() * 114) / 1000;
+        const QString fg = (lum > 150) ? QStringLiteral("#11161c") : QStringLiteral("#ffffff");
+        btn->setText(active ? QStringLiteral("✓") : QString());
+        const QString border = focused ? QStringLiteral("2px solid #ffd54f")
+                                       : (active ? QStringLiteral("2px solid #ffffff")
+                                                 : QStringLiteral("1px solid #303844"));
+        btn->setStyleSheet(
+            QStringLiteral("QPushButton { background: %1; color: %2; font-size: 11px; font-weight: bold; "
+                           "border: %3; border-radius: 2px; padding: 0px; }")
+                .arg(c.name(), fg, border));
+    }
+}
+
+void TrackTimelineWidget::ensureInlineMarkerEditor() {
+    if (marker_inline_frame_ || !canvas_) return;
+    marker_inline_frame_ = new QFrame(canvas_);
+    marker_inline_frame_->setObjectName(QStringLiteral("markerInlineEditor"));
+    marker_inline_frame_->setFrameShape(QFrame::StyledPanel);
+    marker_inline_frame_->setStyleSheet(QStringLiteral(
+        "QFrame#markerInlineEditor { background: #1e2630; border: 1px solid #ffd54f; border-radius: 3px; }"
+        "QLineEdit { background: #12171d; color: #f5f8fc; border: 1px solid #4f6278; padding: 2px 5px; }"));
+    auto* vlay = new QVBoxLayout(marker_inline_frame_);
+    vlay->setContentsMargins(6, 5, 6, 5);
+    vlay->setSpacing(5);
+
+    marker_inline_edit_ = new QLineEdit(marker_inline_frame_);
+    marker_inline_edit_->setObjectName(QStringLiteral("markerInlineNameEdit"));
+    marker_inline_edit_->setPlaceholderText(QStringLiteral("Marker name (empty = remove)"));
+    marker_inline_edit_->setToolTip(QStringLiteral("Enter Marker name (Down: Line/Color, Enter: save, Esc: cancel, empty + Enter: delete)"));
+    marker_inline_edit_->setMinimumWidth(220);
+    marker_inline_edit_->installEventFilter(this);
+    vlay->addWidget(marker_inline_edit_);
+
+    auto* row2 = new QHBoxLayout();
+    row2->setContentsMargins(0, 0, 0, 0);
+    row2->setSpacing(6);
+
+    marker_inline_line_check_ = new QCheckBox(QStringLiteral("Line"), marker_inline_frame_);
+    marker_inline_line_check_->setObjectName(QStringLiteral("markerInlineLineCheck"));
+    marker_inline_line_check_->setFocusPolicy(Qt::StrongFocus);
+    marker_inline_line_check_->setChecked(true);
+    marker_inline_line_check_->setToolTip(QStringLiteral("Draw a full-height vertical divider line (Up: name, Left/Right: color, Space: toggle, Enter: save, Esc: cancel)"));
+    marker_inline_line_check_->installEventFilter(this);
+    row2->addWidget(marker_inline_line_check_);
+
+    for (size_t i = 0; i < kMarkerPresetColors.size(); ++i) {
+        auto* btn = new QPushButton(marker_inline_frame_);
+        btn->setObjectName(QStringLiteral("markerInlineSwatch%1").arg(i));
+        btn->setFixedSize(18, 18);
+        btn->setFocusPolicy(Qt::StrongFocus);
+        btn->setAutoDefault(false);
+        btn->setDefault(false);
+        btn->setToolTip(QStringLiteral("Set marker color to %1 (Up: name, Left/Right: move, Space: select, Enter: save, Esc: cancel)")
+                            .arg(QString::fromLatin1(kMarkerPresetColorNames[i])));
+        const uint32_t rgb = kMarkerPresetColors[i];
+        const int idx = static_cast<int>(i);
+        connect(btn, &QPushButton::clicked, this, [this, rgb, idx, btn] {
+            marker_inline_color_ = rgb;
+            marker_inline_row2_idx_ = 1 + idx;
+            btn->setFocus(Qt::MouseFocusReason);
+            updateInlineMarkerEditorVisuals();
+        });
+        btn->installEventFilter(this);
+        marker_inline_swatches_[i] = btn;
+        row2->addWidget(btn);
+    }
+    row2->addStretch(1);
+    vlay->addLayout(row2);
+
+    updateInlineMarkerEditorVisuals();
+    marker_inline_frame_->adjustSize();
+    marker_inline_frame_->hide();
+}
+
+bool TrackTimelineWidget::isInlineMarkerEditorVisible() const noexcept {
+    return marker_inline_frame_ && marker_inline_frame_->isVisible();
+}
+
+void TrackTimelineWidget::openInlineMarkerEditor(Tick tick) {
+    ensureInlineMarkerEditor();
+    if (!marker_inline_frame_ || !marker_inline_edit_ || !canvas_) return;
+    marker_inline_tick_ = std::max<Tick>(0, tick);
+    marker_inline_row2_idx_ = 0;
+    if (const auto* m = song_.findMarkerAtTick(marker_inline_tick_)) {
+        marker_inline_edit_->setText(QString::fromStdString(m->name));
+        marker_inline_line_check_->setChecked(m->show_vertical_line);
+        marker_inline_color_ = (m->color_rgb != 0) ? m->color_rgb : 0xFFB74D;
+    } else {
+        marker_inline_edit_->clear();
+        marker_inline_line_check_->setChecked(true);
+        marker_inline_color_ = 0xFFB74D;
+    }
+    updateInlineMarkerEditorVisuals();
+
+    const int ruler_y = (timeline_scroll_ && timeline_scroll_->verticalScrollBar())
+                            ? timeline_scroll_->verticalScrollBar()->value()
+                            : 0;
+    const int sx = (timeline_scroll_ && timeline_scroll_->horizontalScrollBar())
+                       ? timeline_scroll_->horizontalScrollBar()->value()
+                       : 0;
+    const int view_w = (timeline_scroll_ && timeline_scroll_->viewport())
+                           ? timeline_scroll_->viewport()->width()
+                           : canvas_->width();
+    const int view_h = (timeline_scroll_ && timeline_scroll_->viewport())
+                           ? timeline_scroll_->viewport()->height()
+                           : canvas_->height();
+    const int raw_x = static_cast<int>(std::llround(static_cast<double>(marker_inline_tick_) * pixelsPerTick()));
+    marker_inline_frame_->adjustSize();
+    const int fw = marker_inline_frame_->width();
+    const int fh = marker_inline_frame_->height();
+    const int clamped_x = std::clamp(raw_x, sx + 4, std::max(sx + 4, sx + view_w - fw - 6));
+    const int clamped_y = std::clamp(ruler_y + rulerHeightPx() + 2,
+                                     ruler_y + 2,
+                                     std::max(ruler_y + 2, ruler_y + view_h - fh - 4));
+    marker_inline_frame_->move(clamped_x, clamped_y);
+    marker_inline_frame_->show();
+    marker_inline_frame_->raise();
+    marker_inline_edit_->setFocus(Qt::PopupFocusReason);
+    marker_inline_edit_->selectAll();
+}
+
+void TrackTimelineWidget::closeInlineMarkerEditor(bool commit, bool restore_canvas_focus) {
+    if (!marker_inline_frame_ || !marker_inline_frame_->isVisible()) return;
+    if (commit && marker_inline_edit_) {
+        const QString name = marker_inline_edit_->text().trimmed();
+        const bool show_line = marker_inline_line_check_ ? marker_inline_line_check_->isChecked() : true;
+        if (name.isEmpty()) {
+            removeMarkerAtTickProgrammatic(marker_inline_tick_);
+        } else {
+            upsertMarkerProgrammatic(marker_inline_tick_, name, marker_inline_color_, show_line);
+        }
+    }
+    marker_inline_frame_->hide();
+    if (canvas_) {
+        if (restore_canvas_focus) {
+            canvas_->setFocus(Qt::OtherFocusReason);
+        }
+        canvas_->update();
+    }
+}
+
+void TrackTimelineWidget::showRulerContextMenu(Tick bar_tick, const QPoint& global_pos) {
+    QMenu menu(this);
+    const auto* existing = song_.findMarkerAtTick(bar_tick);
+    const bool has_named = existing && !existing->name.empty();
+
+    QAction* edit_act = menu.addAction(
+        has_named ? QStringLiteral("Edit Marker here... (Enter)")
+                  : QStringLiteral("Add Marker here... (Enter)"));
+    QAction* line_act = menu.addAction(QStringLiteral("Toggle Vertical Line here (v)"));
+    QAction* del_act = existing ? menu.addAction(QStringLiteral("Delete Marker / Line (Del)")) : nullptr;
+    menu.addSeparator();
+    QAction* jump_act = menu.addAction(QStringLiteral("Jump to Marker (/)"));
+    menu.addSeparator();
+    QAction* sel_bar_act = menu.addAction(QStringLiteral("Select Clips in This Bar"));
+    QAction* sel_sec_act = menu.addAction(QStringLiteral("Select Clips in This Section"));
+    QAction* sel_start_act = menu.addAction(QStringLiteral("Set Selection Start Here"));
+    QAction* sel_end_act = menu.addAction(QStringLiteral("Set Selection End Here"));
+    QAction* sel_loop_act = menu.addAction(QStringLiteral("Select Clips in Loop Range"));
+    sel_loop_act->setEnabled(song_.loop_end_tick > song_.loop_start_tick);
+    QAction* loop_from_sel_act = menu.addAction(QStringLiteral("Set Loop Range to Selection"));
+    loop_from_sel_act->setEnabled(tl_has_range_sel_);
+    QAction* clear_sel_act = menu.addAction(QStringLiteral("Clear Selection"));
+    clear_sel_act->setEnabled(tl_has_range_sel_);
+
+    QAction* chosen = menu.exec(global_pos);
+    if (!chosen) return;
+    if (chosen == edit_act) {
+        openInlineMarkerEditor(bar_tick);
+    } else if (chosen == line_act) {
+        toggleVerticalLineProgrammatic(bar_tick);
+    } else if (del_act && chosen == del_act) {
+        removeMarkerAtTickProgrammatic(bar_tick);
+    } else if (chosen == jump_act) {
+        focusMarkerSearchCombo();
+    } else if (chosen == sel_bar_act) {
+        const Tick b0 = (bar_tick / kBarTicks) * kBarTicks;
+        selectClipsInTimeRange(b0, b0 + kBarTicks);
+    } else if (chosen == sel_sec_act) {
+        const auto [lo, hi] = song_.sectionBoundsAtTick(bar_tick);
+        selectClipsInTimeRange(lo, hi);
+    } else if (chosen == sel_start_act) {
+        const Tick end_t = tl_has_range_sel_
+                               ? (std::max(tl_sel_anchor_tick_, tl_cursor_tick_) + timelineKbdStepTicks())
+                               : (bar_tick + kBarTicks);
+        selectClipsInTimeRange(bar_tick, std::max(bar_tick + timelineKbdStepTicks(), end_t));
+    } else if (chosen == sel_end_act) {
+        const Tick start_t = tl_has_range_sel_ ? std::min(tl_sel_anchor_tick_, tl_cursor_tick_) : 0;
+        const Tick end_t = bar_tick + timelineKbdStepTicks();
+        selectClipsInTimeRange(std::min(start_t, bar_tick), std::max(start_t + timelineKbdStepTicks(), end_t));
+    } else if (chosen == sel_loop_act) {
+        selectClipsInTimeRange(song_.loop_start_tick, song_.loop_end_tick);
+    } else if (chosen == loop_from_sel_act) {
+        Tick lo = 0;
+        Tick hi = 0;
+        int lvr = 0;
+        int hvr = 0;
+        if (timelineRangeBounds(lo, hi, lvr, hvr) && hi > lo) {
+            song_.loop_range_enabled = true;
+            song_.loop_start_tick = lo;
+            song_.loop_end_tick = hi;
+            syncLoopRangeFromSong();
+            emit loopRangeChanged(true, lo, hi);
+            if (canvas_) canvas_->update();
+        }
+    } else if (chosen == clear_sel_act) {
+        clearTimelineRangeSelection();
+    }
 }
 
 }  // namespace midiseq::gui

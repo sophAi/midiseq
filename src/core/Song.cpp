@@ -6,12 +6,21 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <queue>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace midiseq {
 
@@ -26,6 +35,18 @@ struct Song::BlockRenderCache {
 };
 
 namespace {
+
+void setBackgroundCompileThreadPriority() noexcept {
+#if defined(__linux__)
+    sched_param sp{};
+    sp.sched_priority = 0;
+    pthread_setschedparam(pthread_self(), SCHED_BATCH, &sp);
+    const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
+    if (tid > 0) {
+        setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 10);
+    }
+#endif
+}
 
 // Fixed reusable worker pool for parallel multi-block FX rendering (Stage 2).
 // Calling thread also participates in draining batch work items to avoid stalling or deadlocks.
@@ -89,12 +110,26 @@ private:
     }
 
     BlockRenderWorkerPool() {
-        const unsigned hw = std::thread::hardware_concurrency();
-        if (hw <= 1) {
-            worker_count_ = 1;
+        size_t target = 1;
+        if (const char* env = std::getenv("MIDISEQ_COMPILE_THREADS"); env && *env != '\0') {
+            char* end = nullptr;
+            const long parsed = std::strtol(env, &end, 10);
+            if (end != env && parsed >= 1) {
+                target = std::clamp<size_t>(static_cast<size_t>(parsed), 1, 16);
+            }
+        }
+        if (target == 1 && !std::getenv("MIDISEQ_COMPILE_THREADS")) {
+            const unsigned hw = std::thread::hardware_concurrency();
+            if (hw <= 1) {
+                worker_count_ = 1;
+                return;
+            }
+            target = std::clamp<size_t>(static_cast<size_t>(hw) / 2, 2, 4);
+        }
+        worker_count_ = target;
+        if (worker_count_ <= 1) {
             return;
         }
-        worker_count_ = std::clamp<size_t>(static_cast<size_t>(hw), 2, 8);
         const size_t spawned = worker_count_ - 1;  // calling thread participates as the Nth worker
         workers_.reserve(spawned);
         for (size_t i = 0; i < spawned; ++i) {
@@ -116,6 +151,7 @@ private:
     }
 
     void workerLoop() {
+        setBackgroundCompileThreadPriority();
         while (true) {
             std::shared_ptr<Batch> batch;
             {
@@ -345,6 +381,132 @@ bool Song::moveResizeClip(uint64_t clip_id,
     c->start_tick = std::max<Tick>(0, new_start_tick);
     c->length_ticks = std::max<Tick>(0, new_length_ticks);
     return true;
+}
+
+void Song::normalizeMarkers() {
+    uint64_t max_id = 0;
+    for (auto& m : markers) {
+        m.tick = std::max<Tick>(0, m.tick);
+        m.color_rgb &= 0xFFFFFFu;
+        if (m.id > max_id) {
+            max_id = m.id;
+        }
+    }
+    if (next_marker_id_ <= max_id) {
+        next_marker_id_ = max_id + 1;
+    }
+    for (auto& m : markers) {
+        if (m.id == 0) {
+            m.id = next_marker_id_++;
+        }
+    }
+    std::stable_sort(markers.begin(), markers.end(),
+                     [](const TimelineMarker& a, const TimelineMarker& b) {
+                         if (a.tick != b.tick) return a.tick < b.tick;
+                         return a.id < b.id;
+                     });
+}
+
+uint64_t Song::upsertMarker(Tick tick,
+                            const std::string& name,
+                            uint32_t color_rgb,
+                            bool show_vertical_line) {
+    const Tick t = std::max<Tick>(0, tick);
+    for (auto& m : markers) {
+        if (m.tick == t) {
+            m.name = name;
+            m.color_rgb = color_rgb & 0xFFFFFFu;
+            m.show_vertical_line = show_vertical_line;
+            if (m.id == 0) {
+                m.id = next_marker_id_++;
+            }
+            normalizeMarkers();
+            return m.id;
+        }
+    }
+    const uint64_t id = next_marker_id_++;
+    markers.push_back({id, t, name, color_rgb & 0xFFFFFFu, show_vertical_line});
+    normalizeMarkers();
+    return id;
+}
+
+bool Song::removeMarkerAtTick(Tick tick) {
+    const Tick t = std::max<Tick>(0, tick);
+    const size_t old_sz = markers.size();
+    markers.erase(
+        std::remove_if(markers.begin(), markers.end(),
+                       [t](const TimelineMarker& m) { return m.tick == t; }),
+        markers.end());
+    return markers.size() != old_sz;
+}
+
+bool Song::removeMarkerById(uint64_t id) {
+    if (id == 0) return false;
+    const size_t old_sz = markers.size();
+    markers.erase(
+        std::remove_if(markers.begin(), markers.end(),
+                       [id](const TimelineMarker& m) { return m.id == id; }),
+        markers.end());
+    return markers.size() != old_sz;
+}
+
+bool Song::toggleVerticalLineAtTick(Tick tick, uint32_t default_color_rgb) {
+    const Tick t = std::max<Tick>(0, tick);
+    for (auto it = markers.begin(); it != markers.end(); ++it) {
+        if (it->tick == t) {
+            if (!it->name.empty()) {
+                it->show_vertical_line = !it->show_vertical_line;
+            } else {
+                markers.erase(it);
+            }
+            return true;
+        }
+    }
+    upsertMarker(t, std::string(), default_color_rgb, true);
+    return true;
+}
+
+const TimelineMarker* Song::findMarkerAtTick(Tick tick) const noexcept {
+    const Tick t = std::max<Tick>(0, tick);
+    for (const auto& m : markers) {
+        if (m.tick == t) {
+            return &m;
+        }
+    }
+    return nullptr;
+}
+
+const TimelineMarker* Song::findActiveNamedMarkerAtTick(Tick tick) const noexcept {
+    const Tick t = std::max<Tick>(0, tick);
+    const TimelineMarker* active = nullptr;
+    for (const auto& m : markers) {
+        if (m.name.empty()) continue;
+        if (m.tick <= t) {
+            if (!active || m.tick >= active->tick) {
+                active = &m;
+            }
+        }
+    }
+    return active;
+}
+
+std::pair<Tick, Tick> Song::sectionBoundsAtTick(Tick tick) const noexcept {
+    const Tick t = std::max<Tick>(0, tick);
+    const Tick end_limit = std::max<Tick>(totalLengthTicks(), t + kPPQ * 4);
+    Tick lo = 0;
+    Tick hi = end_limit;
+    for (const auto& m : markers) {
+        if (m.tick <= t) {
+            lo = std::max(lo, m.tick);
+        } else if (m.tick > t) {
+            hi = std::min(hi, m.tick);
+            break;
+        }
+    }
+    if (hi <= lo) {
+        hi = lo + kPPQ * 4;
+    }
+    return {lo, hi};
 }
 
 uint64_t Song::splitClip(uint64_t clip_id, Tick split_tick) {
@@ -1066,7 +1228,7 @@ uint8_t Song::globalVolumePercentAtTick(Tick tick) const noexcept {
 std::array<int8_t, kNumChannels> Song::extractStartupSysExVolumes() const noexcept {
     std::array<int8_t, kNumChannels> vols{};
     vols.fill(-1);
-    for (const auto& pkt : startup_sysex) {
+    for (const auto& pkt : startupSysEx()) {
         // Yamaha XG Multi-Part Parameter Change: F0 43 1n 4C 08 <ch:0..15> <al> <dd...> F7
         if (pkt.size() >= 9 &&
             pkt[0] == 0xF0 && pkt[1] == 0x43 &&

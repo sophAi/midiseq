@@ -13,6 +13,7 @@ constexpr const char* kOverviewBoxColorKey = "ui/theme_overview_box_color";
 constexpr const char* kOverviewBoxWidthKey = "ui/theme_overview_box_width";
 constexpr const char* kOverviewShowClipsKey = "ui/theme_overview_show_clips";
 constexpr const char* kSpotlightDimPctKey = "ui/theme_spotlight_dim_pct";
+constexpr const char* kMarkerFillOpacityPctKey = "ui/theme_marker_fill_opacity_pct";
 constexpr const char* kFocusAccentColorKey = "ui/theme_focus_accent_color";
 constexpr const char* kSelectionBgColorKey = "ui/theme_selection_bg_color";
 
@@ -48,6 +49,46 @@ QColor UiThemeManager::overviewBoxGripColor() const noexcept {
 
 int UiThemeManager::spotlightDimAlpha() const noexcept {
     return std::clamp(static_cast<int>(std::llround(spotlight_dim_pct_ * 255.0 / 100.0)), 0, 255);
+}
+
+int UiThemeManager::markerFillAlpha() const noexcept {
+    return std::clamp(static_cast<int>(std::llround(marker_fill_opacity_pct_ * 255.0 / 100.0)), 0, 255);
+}
+
+QString UiThemeManager::scrollBarStyleSheet() const {
+    auto blend = [](const QColor& a, const QColor& b, double t) {
+        return QColor(
+            std::clamp(static_cast<int>(std::llround(a.red() * (1.0 - t) + b.red() * t)), 0, 255),
+            std::clamp(static_cast<int>(std::llround(a.green() * (1.0 - t) + b.green() * t)), 0, 255),
+            std::clamp(static_cast<int>(std::llround(a.blue() * (1.0 - t) + b.blue() * t)), 0, 255));
+    };
+    const QColor handle_normal = blend(selection_bg_color_, focus_accent_color_, 0.48);
+    const QColor handle_hover = blend(selection_bg_color_, focus_accent_color_, 0.78);
+    const QColor handle_pressed = focus_accent_color_;
+
+    return QStringLiteral(
+               "QScrollBar:vertical { background: #1e242d; width: 12px; margin: 0px; "
+               "border: 1px solid #2d3644; border-radius: 4px; }"
+               "QScrollBar::handle:vertical { background: %1; min-height: 28px; "
+               "margin: 1px; border-radius: 4px; }"
+               "QScrollBar::handle:vertical:hover { background: %2; }"
+               "QScrollBar::handle:vertical:pressed { background: %3; }"
+               "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { "
+               "height: 0px; width: 0px; border: none; background: none; }"
+               "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }"
+               "QScrollBar:horizontal { background: #1e242d; height: 12px; margin: 0px; "
+               "border: 1px solid #2d3644; border-radius: 4px; }"
+               "QScrollBar::handle:horizontal { background: %1; min-width: 28px; "
+               "margin: 1px; border-radius: 4px; }"
+               "QScrollBar::handle:horizontal:hover { background: %2; }"
+               "QScrollBar::handle:horizontal:pressed { background: %3; }"
+               "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { "
+               "width: 0px; height: 0px; border: none; background: none; }"
+               "QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: none; }"
+               "QAbstractScrollArea::corner { background: #1e242d; border: none; }")
+        .arg(handle_normal.name(QColor::HexRgb),
+             handle_hover.name(QColor::HexRgb),
+             handle_pressed.name(QColor::HexRgb));
 }
 
 void UiThemeManager::persistIfRequested(bool persist) const {
@@ -96,6 +137,16 @@ void UiThemeManager::setSpotlightDimPercent(int pct, bool persist) {
     const int clamped = std::clamp(pct, kMinSpotlightDimPct, kMaxSpotlightDimPct);
     const bool changed = (clamped != spotlight_dim_pct_);
     spotlight_dim_pct_ = clamped;
+    persistIfRequested(persist);
+    if (changed) {
+        emit themeChanged();
+    }
+}
+
+void UiThemeManager::setMarkerFillOpacityPercent(int pct, bool persist) {
+    const int clamped = std::clamp(pct, kMinMarkerFillOpacityPct, kMaxMarkerFillOpacityPct);
+    const bool changed = (clamped != marker_fill_opacity_pct_);
+    marker_fill_opacity_pct_ = clamped;
     persistIfRequested(persist);
     if (changed) {
         emit themeChanged();
@@ -162,9 +213,11 @@ void UiThemeManager::applyPreset(const QColor& overview_box,
 
 void UiThemeManager::resetToDefaults(bool persist) {
     const bool extra_changed = (show_overview_clips_ != kDefaultShowOverviewClips) ||
-                               (spotlight_dim_pct_ != kDefaultSpotlightDimPct);
+                               (spotlight_dim_pct_ != kDefaultSpotlightDimPct) ||
+                               (marker_fill_opacity_pct_ != kDefaultMarkerFillOpacityPct);
     show_overview_clips_ = kDefaultShowOverviewClips;
     spotlight_dim_pct_ = kDefaultSpotlightDimPct;
+    marker_fill_opacity_pct_ = kDefaultMarkerFillOpacityPct;
     applyPreset(kDefaultOverviewBoxColor,
                 kDefaultOverviewBoxWidth,
                 kDefaultFocusAccentColor,
@@ -182,6 +235,7 @@ void UiThemeManager::saveToSettings(QSettings& settings) const {
     settings.setValue(QString::fromLatin1(kOverviewBoxWidthKey), overview_box_line_width_);
     settings.setValue(QString::fromLatin1(kOverviewShowClipsKey), show_overview_clips_);
     settings.setValue(QString::fromLatin1(kSpotlightDimPctKey), spotlight_dim_pct_);
+    settings.setValue(QString::fromLatin1(kMarkerFillOpacityPctKey), marker_fill_opacity_pct_);
     settings.setValue(QString::fromLatin1(kFocusAccentColorKey),
                       focus_accent_color_.name(QColor::HexRgb));
     settings.setValue(QString::fromLatin1(kSelectionBgColorKey),
@@ -198,12 +252,17 @@ void UiThemeManager::loadFromSettings(QSettings& settings) {
     const int next_dim_pct = std::clamp(
         settings.value(QString::fromLatin1(kSpotlightDimPctKey), kDefaultSpotlightDimPct).toInt(),
         kMinSpotlightDimPct, kMaxSpotlightDimPct);
+    const int next_marker_op = std::clamp(
+        settings.value(QString::fromLatin1(kMarkerFillOpacityPctKey), kDefaultMarkerFillOpacityPct).toInt(),
+        kMinMarkerFillOpacityPct, kMaxMarkerFillOpacityPct);
     const QColor next_accent = loadColor(settings, kFocusAccentColorKey, kDefaultFocusAccentColor);
     const QColor next_sel_bg = loadColor(settings, kSelectionBgColorKey, kDefaultSelectionBgColor);
     const bool extra_changed = (next_show_clips != show_overview_clips_) ||
-                               (next_dim_pct != spotlight_dim_pct_);
+                               (next_dim_pct != spotlight_dim_pct_) ||
+                               (next_marker_op != marker_fill_opacity_pct_);
     show_overview_clips_ = next_show_clips;
     spotlight_dim_pct_ = next_dim_pct;
+    marker_fill_opacity_pct_ = next_marker_op;
     applyPreset(next_box, next_w, next_accent, next_sel_bg, false);
     if (extra_changed) {
         emit themeChanged();

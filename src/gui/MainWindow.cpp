@@ -3,6 +3,7 @@
 #include "BlockStudioWidget.hpp"
 #include "EventListWidget.hpp"
 #include "GlobalAutomationWidget.hpp"
+#include "HybridSynthsClient.hpp"
 #include "MidiPortsDialog.hpp"
 #include "PianoRollWidget.hpp"
 #include "SettingsWidget.hpp"
@@ -28,6 +29,7 @@
 #include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFocusEvent>
 #include <QFontMetrics>
 #include <QGuiApplication>
@@ -65,11 +67,45 @@
 #include <QUndoStack>
 
 #include <algorithm>
+#include <cerrno>
 #include <memory>
 
 namespace midiseq::gui {
 
 namespace {
+
+bool isSyxgV1Packet(const std::vector<uint8_t>& pkt) noexcept {
+    return pkt.size() >= 9 &&
+           pkt[0] == 0xF0 && pkt[1] == 0x7D &&
+           pkt[2] == 0x53 && pkt[3] == 0x59 &&
+           pkt[4] == 0x58 && pkt[5] == 0x47 &&
+           pkt[6] == 0x01 && pkt.back() == 0xF7;
+}
+
+bool isSyxgEndBatch(const std::vector<uint8_t>& pkt) noexcept {
+    return isSyxgV1Packet(pkt) && pkt[7] == 0x7F;
+}
+
+bool isSyxgVstCommand(const std::vector<uint8_t>& pkt) noexcept {
+    if (!isSyxgV1Packet(pkt)) {
+        return false;
+    }
+    const uint8_t cmd = pkt[7];
+    return cmd == 0x0F || cmd == 0x11 || cmd == 0x12 || cmd == 0x14;
+}
+
+bool isSyxgEngineConfigCommand(const std::vector<uint8_t>& pkt) noexcept {
+    return isSyxgV1Packet(pkt) && pkt[7] == 0x0B;
+}
+
+int computeSysExPacketDelayMs(int base_pacing_ms, size_t pkt_size) noexcept {
+    const int base_ms = std::clamp(base_pacing_ms, 1, 50);
+    const int extra = (pkt_size > 256)
+                          ? std::min(5, static_cast<int>((pkt_size + 255) / 512))
+                          : 0;
+    // Cap large chunk pacing at 8-10 ms so 75-chunk VST3 projects restore quickly.
+    return (base_ms <= 10) ? std::min(10, base_ms + extra) : base_ms;
+}
 
 QIcon makePlayIcon() {
     QPixmap pm(20, 20);
@@ -314,38 +350,14 @@ MainWindow::MainWindow(QWidget* parent)
         resize(1420, 780);
     }
 
-    // Create permanent 3-zone global status bar (Left ALSA | Center Full Block Name | Right MIDI In)
-    alsa_status_label_ = new QLabel(this);
-    alsa_status_label_->setObjectName(QStringLiteral("alsaStatusLabel"));
-    alsa_status_label_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-    alsa_status_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    alsa_status_label_->setMinimumWidth(0);
-    statusBar()->addPermanentWidget(alsa_status_label_, 1);
+    // Hide bottom statusBar to save vertical space (status labels live in top Transport toolbar, Option T1)
+    statusBar()->hide();
+    statusBar()->setMaximumHeight(0);
 
-    active_block_status_label_ = new QLabel(QStringLiteral("Block: (none)"), this);
-    active_block_status_label_->setObjectName(QStringLiteral("activeBlockStatusLabel"));
-    active_block_status_label_->setAlignment(Qt::AlignCenter);
-    active_block_status_label_->setStyleSheet(QStringLiteral("font-weight: bold; padding: 0 8px;"));
-    active_block_status_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    active_block_status_label_->setMinimumWidth(0);
-    statusBar()->addPermanentWidget(active_block_status_label_, 2);
-
-    midi_in_label_ = new QLabel(QStringLiteral(" MIDI In: (idle) "), this);
-    midi_in_label_->setObjectName(QStringLiteral("midiInStatusLabel"));
-    midi_in_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    midi_in_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    midi_in_label_->setMinimumWidth(0);
-    midi_in_label_->setStyleSheet(QStringLiteral("font-family: monospace; color: #444; padding: 0 6px;"));
-    statusBar()->addPermanentWidget(midi_in_label_, 1);
-
-    std::string err;
-    if (backend_.open("midiseq_gui", &err)) {
-        restoreMidiPortSettings();
-        updateAlsaStatusMessage();
-    } else {
-        alsa_status_label_->setText(
-            QStringLiteral("ALSA init warning: %1").arg(QString::fromStdString(err)));
-    }
+    transient_status_timer_ = new QTimer(this);
+    transient_status_timer_->setSingleShot(true);
+    connect(transient_status_timer_, &QTimer::timeout,
+            this, &MainWindow::clearTransientStatusMessage);
 
     TooltipManager::instance().installOnApplication(qApp);
     {
@@ -354,14 +366,39 @@ MainWindow::MainWindow(QWidget* parent)
         TooltipManager::instance().loadFromSettings(settings);
         UiThemeManager::instance().loadFromSettings(settings);
     }
+    if (qApp) {
+        qApp->setStyleSheet(UiThemeManager::instance().scrollBarStyleSheet());
+    }
+    connect(&UiThemeManager::instance(), &UiThemeManager::themeChanged,
+            this, [] {
+                if (qApp) {
+                    qApp->setStyleSheet(UiThemeManager::instance().scrollBarStyleSheet());
+                }
+            });
 
     setupTransportToolBar();
+
+    std::string err;
+    if (backend_.open("midiseq_gui", &err)) {
+        restoreMidiPortSettings();
+        updateAlsaStatusMessage();
+    } else {
+        const QString warn = QStringLiteral("ALSA init warning: %1").arg(QString::fromStdString(err));
+        if (alsa_ports_btn_) {
+            alsa_ports_btn_->setToolTip(warn);
+        }
+        showTransientStatusMessage(warn, 5000, true);
+    }
+
     setupWorkspace();
     setupMenus();
+    hs_client_ = new HybridSynthsClient(this);
     {
         QSettings settings(QSettings::IniFormat, QSettings::UserScope,
                            QStringLiteral("midiseq"), QStringLiteral("midiseq"));
         loadMetronomeSettings(settings);
+        loadMidiClockSettings(settings);
+        loadHybridSynthsSettings(settings);
     }
 
     connect(qApp, &QApplication::focusChanged, this, &MainWindow::onAppFocusChanged);
@@ -421,6 +458,10 @@ MainWindow::MainWindow(QWidget* parent)
     sysex_timer_ = new QTimer(this);
     sysex_timer_->setSingleShot(true);
     connect(sysex_timer_, &QTimer::timeout, this, &MainWindow::onSendNextSysExPacket);
+
+    sysex_cooldown_timer_ = new QTimer(this);
+    sysex_cooldown_timer_->setSingleShot(true);
+    connect(sysex_cooldown_timer_, &QTimer::timeout, this, &MainWindow::onSysExCooldownFinished);
 }
 
 MainWindow::~MainWindow() {
@@ -428,15 +469,13 @@ MainWindow::~MainWindow() {
     if (telemetry_timer_) {
         telemetry_timer_->stop();
     }
-    if (sysex_timer_) {
-        sysex_timer_->stop();
-    }
+    cancelSysExSend();
+    cancelHybridSynthsRestore();
     if (recompile_debounce_timer_) {
         recompile_debounce_timer_->stop();
     }
     recompile_trailing_pending_ = false;
     async_compiler_.stop();
-    sysex_tx_queue_.clear();
     if (qApp) {
         qApp->disconnect(this);
         qApp->removeEventFilter(this);
@@ -540,7 +579,7 @@ void MainWindow::setupMenus() {
     connect(ports_act, &QAction::triggered, this, &MainWindow::onOpenMidiPorts);
     midi_menu->addSeparator();
 
-    auto* imp_syx_act = midi_menu->addAction(QStringLiteral("Import .syx into Project (SYXG100)..."));
+    auto* imp_syx_act = midi_menu->addAction(QStringLiteral("Import .syx into Project (HybridSynths)..."));
     connect(imp_syx_act, &QAction::triggered, this, &MainWindow::onImportSyxToProject);
     auto* exp_syx_act = midi_menu->addAction(QStringLiteral("Export Project SysEx (.syx)..."));
     connect(exp_syx_act, &QAction::triggered, this, &MainWindow::onExportProjectSyx);
@@ -568,7 +607,7 @@ void MainWindow::setupMenus() {
 
     send_clock_action_ = midi_menu->addAction(QStringLiteral("Send MIDI Clock (24 PPQ)"));
     send_clock_action_->setCheckable(true);
-    send_clock_action_->setChecked(true);
+    send_clock_action_->setChecked(false);
     connect(send_clock_action_, &QAction::toggled, this, &MainWindow::onSendClockToggled);
 
     auto* view_menu = menuBar()->addMenu(QStringLiteral("&View"));
@@ -758,15 +797,50 @@ void MainWindow::setupTransportToolBar() {
     connect(zoom_reset_action_, &QAction::triggered, this, [this] { handleContextualZoom(0, true); });
     addAction(zoom_reset_action_);
 
-    auto* spacer = new QWidget(tb);
-    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    tb->addWidget(spacer);
+    tb->addSeparator();
+    auto* status_host = new QWidget(tb);
+    status_host->setObjectName(QStringLiteral("topStatusHost"));
+    status_host->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    status_host->setMinimumWidth(0);
+    auto* slay = new QHBoxLayout(status_host);
+    slay->setContentsMargins(6, 0, 6, 0);
+    slay->setSpacing(6);
 
-    auto* ports_btn = new QPushButton(QStringLiteral("ALSA Ports..."), tb);
-    ports_btn->setObjectName(QStringLiteral("alsaPortsButton"));
-    ports_btn->setToolTip(QStringLiteral("Configure ALSA MIDI In / Out port connections"));
-    connect(ports_btn, &QPushButton::clicked, this, &MainWindow::onOpenMidiPorts);
-    tb->addWidget(ports_btn);
+    auto makeVLine = [status_host]() {
+        auto* sep = new QFrame(status_host);
+        sep->setFrameShape(QFrame::VLine);
+        sep->setFrameShadow(QFrame::Sunken);
+        sep->setFixedHeight(16);
+        return sep;
+    };
+
+    cached_block_status_text_ = QStringLiteral("Block: (none)");
+    active_block_status_label_ = new QLabel(cached_block_status_text_, status_host);
+    active_block_status_label_->setObjectName(QStringLiteral("activeBlockStatusLabel"));
+    active_block_status_label_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    active_block_status_label_->setStyleSheet(QStringLiteral("font-weight: bold; padding: 0 4px;"));
+    active_block_status_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    active_block_status_label_->setMinimumWidth(0);
+    slay->addWidget(active_block_status_label_, 2);
+
+    slay->addWidget(makeVLine());
+
+    midi_in_label_ = new QLabel(QStringLiteral("MIDI In: (idle)"), status_host);
+    midi_in_label_->setObjectName(QStringLiteral("midiInStatusLabel"));
+    midi_in_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    midi_in_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    midi_in_label_->setMinimumWidth(0);
+    midi_in_label_->setStyleSheet(QStringLiteral("font-family: monospace; color: #444; padding: 0 4px;"));
+    midi_in_label_->setToolTip(QStringLiteral("Most recent incoming MIDI message"));
+    slay->addWidget(midi_in_label_, 1);
+
+    tb->addWidget(status_host);
+
+    alsa_ports_btn_ = new QPushButton(QStringLiteral("ALSA Ports..."), tb);
+    alsa_ports_btn_->setObjectName(QStringLiteral("alsaPortsButton"));
+    alsa_ports_btn_->setToolTip(QStringLiteral("Configure ALSA MIDI In / Out port connections"));
+    connect(alsa_ports_btn_, &QPushButton::clicked, this, &MainWindow::onOpenMidiPorts);
+    tb->addWidget(alsa_ports_btn_);
 }
 
 void MainWindow::setupWorkspace() {
@@ -902,9 +976,20 @@ void MainWindow::setupWorkspace() {
                     settings_widget_->syncFromWidgets();
                     settings_widget_->setMetronomeVolumePercent(metronome_volume_pct_);
                     settings_widget_->setCountInBars(count_in_bars_);
+                    settings_widget_->setHybridSynthsAutoDump(hs_auto_dump_on_save_);
+                    settings_widget_->setHybridSynthsAutoRestore(hs_auto_restore_on_open_);
                 }
                 syncLiveRecordingToEngine();
                 updateActiveBlockStatusLabel();
+            });
+
+    connect(settings_widget_, &SettingsWidget::hybridSynthsAutoDumpChanged,
+            this, [this](bool enabled) {
+                setHybridSynthsAutoDump(enabled, true);
+            });
+    connect(settings_widget_, &SettingsWidget::hybridSynthsAutoRestoreChanged,
+            this, [this](bool enabled) {
+                setHybridSynthsAutoRestore(enabled, true);
             });
 
     connect(track_timeline_, &TrackTimelineWidget::metronomeModeChanged,
@@ -1013,7 +1098,7 @@ void MainWindow::setupWorkspace() {
     }
 
     connect(block_studio_, &BlockStudioWidget::statusMessageRequested,
-            this, [this](const QString& msg, int ms) { statusBar()->showMessage(msg, ms); });
+            this, [this](const QString& msg, int ms) { showTransientStatusMessage(msg, ms); });
     connect(block_studio_, &BlockStudioWidget::programChangeRequested,
             this, &MainWindow::onProgramChangeRequested);
     connect(block_studio_, &BlockStudioWidget::previewNoteRequested,
@@ -1456,12 +1541,12 @@ void MainWindow::scheduleBlockAuditionRecompile(const QString& block_id, bool im
     if (!recompile_debounce_timer_->isActive()) {
         recompile_trailing_pending_ = false;
         async_compiler_.submitBlockAudition(song_, block_id.toStdString(), looping);
-        recompile_debounce_timer_->start();
+        recompile_debounce_timer_->start(currentRecompileDebounceMs());
     } else {
         recompile_trailing_pending_ = true;
         recompile_trailing_audition_ = true;
         recompile_trailing_audition_id_ = block_id;
-        recompile_debounce_timer_->start();
+        recompile_debounce_timer_->start(currentRecompileDebounceMs());
     }
 }
 
@@ -1483,12 +1568,12 @@ void MainWindow::recompileSongToEngine(bool immediate) {
     if (!recompile_debounce_timer_->isActive()) {
         recompile_trailing_pending_ = false;
         async_compiler_.submitSong(song_, true);
-        recompile_debounce_timer_->start();
+        recompile_debounce_timer_->start(currentRecompileDebounceMs());
     } else {
         recompile_trailing_pending_ = true;
         recompile_trailing_audition_ = false;
         recompile_trailing_audition_id_.clear();
-        recompile_debounce_timer_->start();
+        recompile_debounce_timer_->start(currentRecompileDebounceMs());
     }
 }
 
@@ -1613,7 +1698,7 @@ void MainWindow::restoreMidiPortSettings(QSettings& settings) {
     }
 
     if (!connected_any_out && (!has_saved || !out_clients.isEmpty())) {
-        backend_.connectDefaultOutput(kDefaultSyxgClientName, kDefaultSyxgPortName);
+        backend_.connectDefaultOutput(kDefaultSynthClientName, kDefaultSynthPortName);
     }
 
     const auto avail_ins = backend_.listInputSources();
@@ -1713,6 +1798,68 @@ void MainWindow::loadMetronomeSettings(QSettings& settings) {
     setCountInBars(ci_bars, false);
 }
 
+void MainWindow::setSendMidiClock(bool enabled, bool persist) {
+    engine_.setSendMidiClock(enabled);
+    if (send_clock_action_) {
+        QSignalBlocker block(send_clock_action_);
+        send_clock_action_->setChecked(enabled);
+    }
+    if (persist) {
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                           QStringLiteral("midiseq"), QStringLiteral("midiseq"));
+        saveMidiClockSettings(settings);
+    }
+}
+
+void MainWindow::saveMidiClockSettings(QSettings& settings) const {
+    settings.setValue(QStringLiteral("midi/send_midi_clock"), engine_.sendMidiClock());
+    settings.sync();
+}
+
+void MainWindow::loadMidiClockSettings(QSettings& settings) {
+    const bool enabled = settings.value(QStringLiteral("midi/send_midi_clock"), false).toBool();
+    setSendMidiClock(enabled, false);
+}
+
+void MainWindow::setHybridSynthsAutoDump(bool enabled, bool persist) {
+    hs_auto_dump_on_save_ = enabled;
+    if (settings_widget_) {
+        settings_widget_->setHybridSynthsAutoDump(enabled);
+    }
+    if (persist) {
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                           QStringLiteral("midiseq"), QStringLiteral("midiseq"));
+        saveHybridSynthsSettings(settings);
+    }
+}
+
+void MainWindow::setHybridSynthsAutoRestore(bool enabled, bool persist) {
+    hs_auto_restore_on_open_ = enabled;
+    if (settings_widget_) {
+        settings_widget_->setHybridSynthsAutoRestore(enabled);
+    }
+    if (persist) {
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                           QStringLiteral("midiseq"), QStringLiteral("midiseq"));
+        saveHybridSynthsSettings(settings);
+    }
+}
+
+void MainWindow::saveHybridSynthsSettings(QSettings& settings) const {
+    settings.setValue(QStringLiteral("hybridsynths/auto_dump_on_save"), hs_auto_dump_on_save_);
+    settings.setValue(QStringLiteral("hybridsynths/auto_restore_on_open"), hs_auto_restore_on_open_);
+    settings.sync();
+}
+
+void MainWindow::loadHybridSynthsSettings(QSettings& settings) {
+    const bool auto_dump =
+        settings.value(QStringLiteral("hybridsynths/auto_dump_on_save"), true).toBool();
+    const bool auto_restore =
+        settings.value(QStringLiteral("hybridsynths/auto_restore_on_open"), true).toBool();
+    setHybridSynthsAutoDump(auto_dump, false);
+    setHybridSynthsAutoRestore(auto_restore, false);
+}
+
 void MainWindow::syncLiveRecordingToEngine() {
     bool armed = false;
     if (isBlocksWorkspaceActive()) {
@@ -1767,21 +1914,54 @@ void MainWindow::updateAlsaStatusMessage() {
             }
             labels.append(label);
         }
-        if (alsa_status_label_) {
-            alsa_status_label_->setText(
-                QStringLiteral("ALSA Client %1 | Out -> %2%3")
-                    .arg(backend_.clientId())
-                    .arg(labels.join(QStringLiteral(", ")))
-                    .arg(in_suffix));
+        if (alsa_ports_btn_) {
+            const QString txt = QStringLiteral("Configure ALSA MIDI In / Out ports\nALSA Client %1 | Out -> %2%3")
+                                    .arg(backend_.clientId())
+                                    .arg(labels.join(QStringLiteral(", ")))
+                                    .arg(in_suffix);
+            alsa_ports_btn_->setToolTip(txt);
         }
     } else {
-        if (alsa_status_label_) {
-            alsa_status_label_->setText(
-                QStringLiteral("ALSA Client %1 | Out: (none — click ALSA Ports)%2")
-                    .arg(backend_.clientId())
-                    .arg(in_suffix));
+        if (alsa_ports_btn_) {
+            const QString txt = QStringLiteral("Configure ALSA MIDI In / Out ports\nALSA Client %1 | Out: (none)%2")
+                                    .arg(backend_.clientId())
+                                    .arg(in_suffix);
+            alsa_ports_btn_->setToolTip(txt);
         }
     }
+}
+
+void MainWindow::showTransientStatusMessage(const QString& message, int timeout_ms, bool highlight_warn) {
+    if (destroying_ || !active_block_status_label_) {
+        return;
+    }
+    transient_status_active_ = true;
+    active_block_status_label_->setText(message);
+    active_block_status_label_->setToolTip(message);
+    active_block_status_label_->setStyleSheet(
+        highlight_warn
+            ? QStringLiteral("font-weight: bold; color: #b45309; padding: 0 4px;")
+            : QStringLiteral("font-weight: bold; color: #1d4ed8; padding: 0 4px;"));
+    if (transient_status_timer_) {
+        if (timeout_ms > 0) {
+            transient_status_timer_->start(timeout_ms);
+        } else {
+            transient_status_timer_->stop();
+        }
+    }
+}
+
+void MainWindow::clearTransientStatusMessage() {
+    if (transient_status_timer_) {
+        transient_status_timer_->stop();
+    }
+    transient_status_active_ = false;
+    if (destroying_ || !active_block_status_label_) {
+        return;
+    }
+    active_block_status_label_->setStyleSheet(QStringLiteral("font-weight: bold; padding: 0 4px;"));
+    active_block_status_label_->setText(cached_block_status_text_);
+    active_block_status_label_->setToolTip(cached_block_status_tooltip_);
 }
 
 void MainWindow::updateActiveBlockStatusLabel() {
@@ -1802,8 +1982,18 @@ void MainWindow::updateActiveBlockStatusLabel() {
 
     const MidiBlock* blk = !bid.isEmpty() ? song_.findBlock(bid.toStdString()) : nullptr;
     if (!blk) {
-        active_block_status_label_->setText(QStringLiteral("Block: (none)"));
-        active_block_status_label_->setToolTip(QString());
+        const QString none_text = QStringLiteral("Block: (none)");
+        const bool block_changed = (none_text != cached_block_status_text_);
+        cached_block_status_text_ = none_text;
+        cached_block_status_tooltip_.clear();
+        if (transient_status_active_ && block_changed && !last_ui_counting_in_ && !isSendingSysEx()) {
+            clearTransientStatusMessage();
+            return;
+        }
+        if (!transient_status_active_) {
+            active_block_status_label_->setText(cached_block_status_text_);
+            active_block_status_label_->setToolTip(cached_block_status_tooltip_);
+        }
         return;
     }
 
@@ -1819,8 +2009,17 @@ void MainWindow::updateActiveBlockStatusLabel() {
                              .arg(blk->processors().empty() ? QString() : QStringLiteral(" +Alg"))
                              .arg(lpb)
                              .arg(rows);
-    active_block_status_label_->setText(text);
-    active_block_status_label_->setToolTip(text);
+    const bool block_changed = (text != cached_block_status_text_);
+    cached_block_status_text_ = text;
+    cached_block_status_tooltip_ = text;
+    if (transient_status_active_ && block_changed && !last_ui_counting_in_ && !isSendingSysEx()) {
+        clearTransientStatusMessage();
+        return;
+    }
+    if (!transient_status_active_) {
+        active_block_status_label_->setText(text);
+        active_block_status_label_->setToolTip(text);
+    }
 }
 
 void MainWindow::updateTransportPlayIcon(bool playing) {
@@ -1871,9 +2070,12 @@ void MainWindow::syncPositionToViews(Tick display_tick) {
 
 void MainWindow::seekToPosition(Tick tick) {
     Tick target = std::max<Tick>(0, tick);
-    const Tick total_len = song_.totalLengthTicks();
-    if (total_len > 0 && target >= total_len) {
-        target = total_len - 1;
+    Tick seek_limit = song_.totalLengthTicks();
+    for (const auto& m : song_.markers) {
+        seek_limit = std::max<Tick>(seek_limit, m.tick + 1);
+    }
+    if (seek_limit > 0 && target >= seek_limit) {
+        target = seek_limit - 1;
     }
     ui_position_tick_ = target;
     last_synced_tick_ = -1;
@@ -1918,6 +2120,14 @@ void MainWindow::seekBlockPosition(Tick tick) {
 }
 
 void MainWindow::startBlockPlayback() {
+    if (isSendingSysEx() || isHybridSynthsRestoring()) {
+        const QString msg = isHybridSynthsRestoring()
+                                ? QStringLiteral("Restoring HybridSynths state — playback paused until ready (press Panic to cancel).")
+                                : QStringLiteral("Restoring synth SysEx — playback paused until ready (press Panic to cancel).");
+        showTransientStatusMessage(msg, 2500, true);
+        updateTransportPlayIcon(false);
+        return;
+    }
     if (track_timeline_) {
         track_timeline_->finalizeActiveLiveRecording();
     }
@@ -2393,8 +2603,11 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         auto* ke = static_cast<QKeyEvent*>(event);
         const auto mods = ke->modifiers();
         const bool is_tab_key = (ke->key() == Qt::Key_Tab || ke->key() == Qt::Key_Backtab);
-        if (is_tab_key) {
-            if (event->type() == QEvent::KeyRelease) {
+        const bool is_slash_key =
+            (ke->key() == Qt::Key_Slash &&
+             !(mods & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier | Qt::KeypadModifier)));
+        if (is_tab_key || (is_slash_key && event->type() != QEvent::KeyRelease)) {
+            if (is_tab_key && event->type() == QEvent::KeyRelease) {
                 if (isFocusSpotlightVisible()) {
                     if (!ke->isAutoRepeat()) {
                         hideFocusSpotlight();
@@ -2411,7 +2624,8 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
                 const auto nav_mods = mods &
                                       (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier);
                 // Global Ctrl+Tab toggles Tracks / Blocks (matches Ctrl+`; intercepts QMdiArea NextChild)
-                if (inside_win && no_modal && ke->key() == Qt::Key_Tab && nav_mods == Qt::ControlModifier) {
+                if (is_tab_key && inside_win && no_modal && ke->key() == Qt::Key_Tab &&
+                    nav_mods == Qt::ControlModifier) {
                     if (event->type() == QEvent::ShortcutOverride) {
                         ke->accept();
                         return true;
@@ -2445,7 +2659,20 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
                       block_studio_->eventList()->tableWidget()->viewport()->isAncestorOf(fw)));
                 const bool eligible =
                     inside_win && !on_settings && !in_text && !in_inline_editor && no_modal;
-                if (eligible) {
+                if (is_slash_key) {
+                    if (eligible && !isBlocksWorkspaceActive() && !isFocusSpotlightVisible() &&
+                        track_timeline_ != nullptr) {
+                        if (event->type() == QEvent::ShortcutOverride) {
+                            ke->accept();
+                            return true;
+                        }
+                        if (!ke->isAutoRepeat()) {
+                            track_timeline_->focusMarkerSearchCombo();
+                        }
+                        ke->accept();
+                        return true;
+                    }
+                } else if (eligible) {
                     const bool plain_tab = (ke->key() == Qt::Key_Tab && nav_mods == Qt::NoModifier);
                     const bool blocked_tab_combo = (ke->key() == Qt::Key_Backtab);
                     if (plain_tab) {
@@ -2626,6 +2853,14 @@ void MainWindow::onStepForward() {
 }
 
 void MainWindow::onPlay() {
+    if (isSendingSysEx() || isHybridSynthsRestoring()) {
+        const QString msg = isHybridSynthsRestoring()
+                                ? QStringLiteral("Restoring HybridSynths state — playback paused until ready (press Panic to cancel).")
+                                : QStringLiteral("Restoring synth SysEx — playback paused until ready (press Panic to cancel).");
+        showTransientStatusMessage(msg, 2500, true);
+        updateTransportPlayIcon(false);
+        return;
+    }
     if (block_studio_) {
         block_studio_->finalizeActiveLiveRecording();
     }
@@ -2691,6 +2926,14 @@ void MainWindow::onTogglePlay() {
 }
 
 void MainWindow::onPanic() {
+    const bool cancelled_sysex = isSendingSysEx();
+    if (cancelled_sysex) {
+        cancelSysExSend();
+    }
+    const bool cancelled_hs = isHybridSynthsRestoring();
+    if (cancelled_hs) {
+        cancelHybridSynthsRestore();
+    }
     if (track_timeline_) {
         track_timeline_->finalizeActiveLiveRecording();
     }
@@ -2706,6 +2949,13 @@ void MainWindow::onPanic() {
     }
     engine_.panic();
     updateTransportPlayIcon(false);
+    if (cancelled_hs) {
+        showTransientStatusMessage(
+            QStringLiteral("Cancelled HybridSynths restore and sent Panic."), 3000, true);
+    } else if (cancelled_sysex) {
+        showTransientStatusMessage(
+            QStringLiteral("Cancelled SysEx restore and sent Panic."), 3000, true);
+    }
 }
 
 void MainWindow::onBpmChanged(double bpm) {
@@ -2735,7 +2985,11 @@ void MainWindow::onKeyScaleChanged() {
 }
 
 void MainWindow::onOpenMidiPorts() {
-    MidiPortsDialog dlg(backend_, this);
+    MidiPortsDialog dlg(
+        backend_, this,
+        [this](std::function<void(bool ok, const QString& status)> cb) {
+            connectHybridSynthsInteractive(std::move(cb));
+        });
     dlg.exec();
     if (dlg.wasModified()) {
         saveMidiPortSettings();
@@ -2743,17 +2997,218 @@ void MainWindow::onOpenMidiPorts() {
     updateAlsaStatusMessage();
 }
 
-void MainWindow::applyLoadedSong(Song new_song, const QString& project_path, bool trigger_startup_sysex) {
-    if (sysex_timer_) {
-        sysex_timer_->stop();
+bool MainWindow::connectHybridSynthsExclusiveByPort(const QString& alsa_port,
+                                                    QString* matched_desc) {
+    if (!backend_.isOpen()) {
+        return false;
     }
+    int c = -1;
+    int p = -1;
+    if (!alsa_port.isEmpty() && alsa_port != QStringLiteral("--") &&
+        AlsaMidiBackend::parsePortAddress(alsa_port.toStdString(), c, p)) {
+        std::string err;
+        if (backend_.connectOutputExclusive(c, p, &err)) {
+            if (matched_desc) {
+                *matched_desc = QStringLiteral("%1 / %2 (%3)")
+                                    .arg(QString::fromLatin1(kDefaultSynthClientName))
+                                    .arg(QString::fromLatin1(kDefaultSynthPortName))
+                                    .arg(alsa_port);
+            }
+            return true;
+        }
+    }
+    AlsaPortInfo matched;
+    if (backend_.connectDefaultOutputExclusive(kDefaultSynthClientName, kDefaultSynthPortName, &matched)) {
+        if (matched_desc) {
+            *matched_desc = QStringLiteral("%1 / %2 (%3)")
+                                .arg(QString::fromStdString(matched.client_name))
+                                .arg(QString::fromStdString(matched.port_name))
+                                .arg(QString::fromStdString(matched.address()));
+        }
+        return true;
+    }
+    return false;
+}
+
+void MainWindow::connectHybridSynthsInteractive(
+    std::function<void(bool ok, const QString& status)> cb) {
+    if (!hs_client_) {
+        if (cb) cb(false, QStringLiteral("HybridSynths IPC client unavailable."));
+        return;
+    }
+    showTransientStatusMessage(QStringLiteral("Checking HybridSynths..."), 0);
+    auto finishConnect = [this, cb](bool ok, const QString& port, const QString& err_msg) {
+        if (!ok) {
+            showTransientStatusMessage(err_msg, 5000, true);
+            if (cb) cb(false, err_msg);
+            return;
+        }
+        QString desc;
+        if (connectHybridSynthsExclusiveByPort(port, &desc)) {
+            saveMidiPortSettings();
+            updateAlsaStatusMessage();
+            const QString msg = QStringLiteral("Exclusively connected MIDI Out -> %1.").arg(desc);
+            showTransientStatusMessage(msg, 4000);
+            if (cb) cb(true, msg);
+            return;
+        }
+        const QString msg = QStringLiteral(
+            "HybridSynths is running, but ALSA port '%1 / %2' was not found yet.")
+                                .arg(QString::fromLatin1(kDefaultSynthClientName))
+                                .arg(QString::fromLatin1(kDefaultSynthPortName));
+        showTransientStatusMessage(msg, 5000, true);
+        if (cb) cb(false, msg);
+    };
+
+    auto ensureAndConnect = [this, finishConnect]() {
+        showTransientStatusMessage(QStringLiteral("Waiting for HybridSynths engine..."), 0);
+        hs_client_->ensureRunning(false, [finishConnect](const HybridSynthsClient::EnsureRunningResult& eres) {
+            if (!eres.ok) {
+                const QString msg = eres.code.isEmpty()
+                                        ? eres.error
+                                        : QStringLiteral("[%1] %2").arg(eres.code, eres.error);
+                finishConnect(false, QString(), QStringLiteral("Failed to start HybridSynths: %1").arg(msg));
+                return;
+            }
+            finishConnect(true, eres.alsa_port, QString());
+        });
+    };
+
+    hs_client_->ping([this, finishConnect, ensureAndConnect](const HybridSynthsClient::PingResult& pres) {
+        if (pres.ok) {
+            if (pres.running && !pres.alsa_port.isEmpty() && pres.alsa_port != QStringLiteral("--")) {
+                finishConnect(true, pres.alsa_port, QString());
+            } else {
+                ensureAndConnect();
+            }
+            return;
+        }
+        showTransientStatusMessage(QStringLiteral("Launching HybridSynths..."), 0);
+        hs_client_->launchAndWaitForSocket(
+            false,
+            [ensureAndConnect, finishConnect](bool launch_ok, const QString& launch_err) {
+                if (!launch_ok) {
+                    finishConnect(false, QString(), launch_err);
+                    return;
+                }
+                ensureAndConnect();
+            },
+            20000);
+    });
+}
+
+void MainWindow::cancelHybridSynthsRestore() {
+    ++hs_restore_gen_;
+    hs_restore_active_ = false;
+    if (hs_client_) {
+        hs_client_->cancelAll();
+    }
+}
+
+void MainWindow::startHybridSynthsRestore(const std::string& state_json,
+                                          const QString& source_label,
+                                          bool chain_startup_sysex) {
+    if (!hs_client_) {
+        if (chain_startup_sysex) {
+            sendProjectSysExNow();
+        }
+        return;
+    }
+    cancelHybridSynthsRestore();
+    engine_.stop();
+    updateTransportPlayIcon(false);
+    hs_restore_active_ = true;
+    const uint64_t my_gen = hs_restore_gen_;
+    showTransientStatusMessage(QStringLiteral("Restoring HybridSynths state..."), 0);
+
+    auto doApply = [this, my_gen, state_json, source_label, chain_startup_sysex]() {
+        if (my_gen != hs_restore_gen_ || !hs_restore_active_) {
+            return;
+        }
+        showTransientStatusMessage(QStringLiteral("Applying HybridSynths project state..."), 0);
+        hs_client_->applyState(
+            state_json,
+            source_label,
+            /*wait_vst_ready=*/true,
+            [this, my_gen, chain_startup_sysex](const HybridSynthsClient::ApplyStateResult& ares) {
+                if (my_gen != hs_restore_gen_) {
+                    return;
+                }
+                hs_restore_active_ = false;
+                if (!ares.ok) {
+                    const QString detail = ares.code.isEmpty()
+                                               ? ares.error
+                                               : QStringLiteral("[%1] %2").arg(ares.code, ares.error);
+                    showTransientStatusMessage(
+                        QStringLiteral("HybridSynths restore failed: %1").arg(detail), 6000, true);
+                    if (chain_startup_sysex) {
+                        sendProjectSysExNow();
+                    }
+                    return;
+                }
+                QString desc;
+                if (connectHybridSynthsExclusiveByPort(ares.alsa_port, &desc)) {
+                    saveMidiPortSettings();
+                    updateAlsaStatusMessage();
+                }
+                if (!ares.vst_ready || !ares.vst_errors.isEmpty()) {
+                    const QString err_summary = ares.vst_errors.isEmpty()
+                                                    ? QStringLiteral("some VST plugin(s) still initializing")
+                                                    : ares.vst_errors.join(QStringLiteral("; "));
+                    showTransientStatusMessage(
+                        QStringLiteral("HybridSynths restored with VST warning: %1").arg(err_summary),
+                        6000, true);
+                } else {
+                    showTransientStatusMessage(
+                        QStringLiteral("HybridSynths state restored (%1).")
+                            .arg(ares.restarted ? QStringLiteral("engine restarted") : QStringLiteral("live update")),
+                        4000);
+                }
+                if (chain_startup_sysex) {
+                    sendProjectSysExNow();
+                }
+            },
+            25000);
+    };
+
+    hs_client_->ping([this, my_gen, doApply, chain_startup_sysex](const HybridSynthsClient::PingResult& pres) {
+        if (my_gen != hs_restore_gen_ || !hs_restore_active_) {
+            return;
+        }
+        if (pres.ok) {
+            doApply();
+            return;
+        }
+        showTransientStatusMessage(
+            QStringLiteral("Launching HybridSynths (--no-autostart)..."), 0);
+        hs_client_->launchAndWaitForSocket(
+            /*no_autostart=*/true,
+            [this, my_gen, doApply, chain_startup_sysex](bool ok, const QString& err) {
+                if (my_gen != hs_restore_gen_) {
+                    return;
+                }
+                if (!ok) {
+                    hs_restore_active_ = false;
+                    showTransientStatusMessage(err, 6000, true);
+                    if (chain_startup_sysex) {
+                        sendProjectSysExNow();
+                    }
+                    return;
+                }
+                doApply();
+            },
+            20000);
+    });
+}
+
+void MainWindow::applyLoadedSong(Song new_song, const QString& project_path, bool trigger_startup_sysex) {
+    cancelSysExSend();
+    cancelHybridSynthsRestore();
     if (recompile_debounce_timer_) {
         recompile_debounce_timer_->stop();
     }
     recompile_trailing_pending_ = false;
     async_compiler_.stop();
-    sysex_tx_queue_.clear();
-    sysex_tx_index_ = 0;
     if (track_timeline_) {
         track_timeline_->resetLiveRecordingState();
     }
@@ -2802,7 +3257,13 @@ void MainWindow::applyLoadedSong(Song new_song, const QString& project_path, boo
     }
     updateActiveBlockStatusLabel();
 
-    if (trigger_startup_sysex && song_.auto_send_startup_sysex && !song_.startup_sysex.empty()) {
+    const bool has_syx = trigger_startup_sysex && song_.auto_send_startup_sysex && song_.hasStartupSysEx();
+    if (trigger_startup_sysex && hs_auto_restore_on_open_ && song_.hasHybridSynthsState()) {
+        const QString src_label = project_path.isEmpty()
+                                      ? QStringLiteral("project.msq.json")
+                                      : QFileInfo(project_path).fileName();
+        startHybridSynthsRestore(song_.hybridSynthsStateJson(), src_label, has_syx);
+    } else if (has_syx) {
         sendProjectSysExNow();
     }
 }
@@ -2818,7 +3279,7 @@ void MainWindow::onNewSong() {
     empty.setCell(s0, 0, "B01");
     empty.syncClipsFromSteps();
     applyLoadedSong(std::move(empty), QString());
-    statusBar()->showMessage(QStringLiteral("Created new project."), 3000);
+    showTransientStatusMessage(QStringLiteral("Created new project."), 3000);
 }
 
 void MainWindow::onOpenProject() {
@@ -2835,9 +3296,68 @@ void MainWindow::onOpenProject() {
         return;
     }
     applyLoadedSong(std::move(loaded), path, true);
-    if (!isSendingSysEx()) {
-        statusBar()->showMessage(QStringLiteral("Loaded project: %1").arg(path), 4000);
+    if (!isSendingSysEx() && !isHybridSynthsRestoring()) {
+        showTransientStatusMessage(QStringLiteral("Loaded project: %1").arg(path), 4000);
     }
+}
+
+void MainWindow::finishSaveProjectToPath(const QString& path,
+                                         bool update_current_path,
+                                         const QString& dump_warning) {
+    saving_project_in_flight_ = false;
+    std::string err;
+    if (!ProjectSerializer::saveToFile(path.toStdString(), song_, &err)) {
+        QMessageBox::warning(this, QStringLiteral("Save Project Failed"), QString::fromStdString(err));
+        return;
+    }
+    if (update_current_path) {
+        current_project_path_ = path;
+    }
+    if (!dump_warning.isEmpty()) {
+        showTransientStatusMessage(
+            QStringLiteral("Saved project: %1 (kept prior HybridSynths state: %2)")
+                .arg(path, dump_warning),
+            5500, true);
+    } else {
+        showTransientStatusMessage(QStringLiteral("Saved project: %1").arg(path), 4000);
+    }
+}
+
+void MainWindow::saveProjectToPathAsync(const QString& path, bool update_current_path) {
+    if (saving_project_in_flight_) {
+        showTransientStatusMessage(QStringLiteral("Save already in progress..."), 2000, true);
+        return;
+    }
+    const bool connected_to_hs =
+        hs_auto_dump_on_save_ && hs_client_ &&
+        backend_.isConnectedToOutput(kDefaultSynthClientName, kDefaultSynthPortName);
+    if (!connected_to_hs) {
+        finishSaveProjectToPath(path, update_current_path, QString());
+        return;
+    }
+
+    saving_project_in_flight_ = true;
+    showTransientStatusMessage(QStringLiteral("Dumping HybridSynths state..."), 0);
+    hs_client_->ping([this, path, update_current_path](const HybridSynthsClient::PingResult& pres) {
+        if (!pres.ok || !pres.running) {
+            finishSaveProjectToPath(path, update_current_path, QString());
+            return;
+        }
+        hs_client_->dumpState(
+            true,
+            [this, path, update_current_path](const HybridSynthsClient::DumpStateResult& dres) {
+                if (dres.ok && !dres.state_json.empty()) {
+                    song_.setHybridSynthsStateJson(dres.state_json);
+                    finishSaveProjectToPath(path, update_current_path, QString());
+                } else {
+                    const QString warn = dres.code.isEmpty()
+                                             ? dres.error
+                                             : QStringLiteral("[%1] %2").arg(dres.code, dres.error);
+                    finishSaveProjectToPath(path, update_current_path, warn);
+                }
+            },
+            10000);
+    });
 }
 
 void MainWindow::onSaveProject() {
@@ -2845,12 +3365,7 @@ void MainWindow::onSaveProject() {
         onSaveProjectAs();
         return;
     }
-    std::string err;
-    if (!ProjectSerializer::saveToFile(current_project_path_.toStdString(), song_, &err)) {
-        QMessageBox::warning(this, QStringLiteral("Save Project Failed"), QString::fromStdString(err));
-        return;
-    }
-    statusBar()->showMessage(QStringLiteral("Saved project: %1").arg(current_project_path_), 4000);
+    saveProjectToPathAsync(current_project_path_, false);
 }
 
 void MainWindow::onSaveProjectAs() {
@@ -2861,13 +3376,7 @@ void MainWindow::onSaveProjectAs() {
     if (path.isEmpty()) {
         return;
     }
-    std::string err;
-    if (!ProjectSerializer::saveToFile(path.toStdString(), song_, &err)) {
-        QMessageBox::warning(this, QStringLiteral("Save Project Failed"), QString::fromStdString(err));
-        return;
-    }
-    current_project_path_ = path;
-    statusBar()->showMessage(QStringLiteral("Saved project: %1").arg(path), 4000);
+    saveProjectToPathAsync(path, true);
 }
 
 void MainWindow::onImportMidi() {
@@ -2886,7 +3395,7 @@ void MainWindow::onImportMidi() {
         return;
     }
     applyLoadedSong(std::move(imported), QString());
-    statusBar()->showMessage(QStringLiteral("Imported SMF: %1").arg(path), 4000);
+    showTransientStatusMessage(QStringLiteral("Imported SMF: %1").arg(path), 4000);
 }
 
 void MainWindow::onExportMidi() {
@@ -2902,7 +3411,7 @@ void MainWindow::onExportMidi() {
         QMessageBox::warning(this, QStringLiteral("Export MIDI Failed"), QString::fromStdString(err));
         return;
     }
-    statusBar()->showMessage(QStringLiteral("Exported SMF Type 1: %1").arg(path), 4000);
+    showTransientStatusMessage(QStringLiteral("Exported SMF Type 1: %1").arg(path), 4000);
 }
 
 void MainWindow::onImportSyxToProject() {
@@ -2920,17 +3429,18 @@ void MainWindow::onImportSyxToProject() {
     }
     size_t total_bytes = 0;
     for (const auto& p : packets) total_bytes += p.size();
-    song_.startup_sysex = std::move(packets);
-    statusBar()->showMessage(
+    const size_t pkt_count = packets.size();
+    song_.setStartupSysEx(std::move(packets));
+    showTransientStatusMessage(
         QStringLiteral("Embedded %1 SysEx packets (%2 bytes) into project. Save .msq.json to persist.")
-            .arg(song_.startup_sysex.size())
+            .arg(pkt_count)
             .arg(total_bytes),
         5000);
 }
 
 void MainWindow::onExportProjectSyx() {
-    if (song_.startup_sysex.empty()) {
-        statusBar()->showMessage(QStringLiteral("Project has no embedded startup SysEx."), 3000);
+    if (!song_.hasStartupSysEx()) {
+        showTransientStatusMessage(QStringLiteral("Project has no embedded startup SysEx."), 3000);
         return;
     }
     const QString path = QFileDialog::getSaveFileName(
@@ -2941,48 +3451,78 @@ void MainWindow::onExportProjectSyx() {
         return;
     }
     std::string err;
-    if (!saveSyxFile(path.toStdString(), song_.startup_sysex, &err)) {
+    if (!saveSyxFile(path.toStdString(), song_.startupSysEx(), &err)) {
         QMessageBox::warning(this, QStringLiteral("Export .syx Failed"), QString::fromStdString(err));
         return;
     }
-    statusBar()->showMessage(QStringLiteral("Exported project SysEx: %1").arg(path), 4000);
+    showTransientStatusMessage(QStringLiteral("Exported project SysEx: %1").arg(path), 4000);
+}
+
+void MainWindow::cancelSysExSend() {
+    if (sysex_timer_) {
+        sysex_timer_->stop();
+    }
+    if (sysex_cooldown_timer_) {
+        sysex_cooldown_timer_->stop();
+    }
+    sysex_tx_queue_.reset();
+    sysex_tx_index_ = 0;
+    sysex_tx_bytes_ = 0;
+    sysex_tx_drain_pending_ = false;
+    sysex_tx_retry_count_ = 0;
+    sysex_cooldown_active_ = false;
+    sysex_tx_has_end_batch_ = false;
+    sysex_tx_has_vst_ = false;
+    sysex_tx_has_engine_cfg_ = false;
+    sysex_tx_completed_packets_ = 0;
+    sysex_tx_completed_bytes_ = 0;
 }
 
 void MainWindow::onClearProjectSyx() {
-    sysex_timer_->stop();
-    sysex_tx_queue_.clear();
-    sysex_tx_index_ = 0;
-    song_.startup_sysex.clear();
-    statusBar()->showMessage(QStringLiteral("Cleared embedded project SysEx."), 3000);
+    cancelSysExSend();
+    song_.clearStartupSysEx();
+    showTransientStatusMessage(QStringLiteral("Cleared embedded project SysEx."), 3000);
 }
 
 void MainWindow::sendProjectSysExNow() {
     if (!backend_.isOpen()) {
-        statusBar()->showMessage(QStringLiteral("ALSA backend is not open."), 3000);
+        showTransientStatusMessage(QStringLiteral("ALSA backend is not open."), 3000);
         return;
     }
-    if (song_.startup_sysex.empty()) {
-        statusBar()->showMessage(QStringLiteral("No embedded startup SysEx to send."), 3000);
+    if (!song_.hasStartupSysEx()) {
+        showTransientStatusMessage(QStringLiteral("No embedded startup SysEx to send."), 3000);
         return;
     }
     // Always stop playback before transmitting large SysEx batches.
+    cancelSysExSend();
     engine_.stop();
+    updateTransportPlayIcon(false);
     sysex_tx_queue_ = song_.startup_sysex;
-    sysex_tx_index_ = 0;
-    sysex_tx_bytes_ = 0;
-    statusBar()->showMessage(
-        QStringLiteral("Sending project SysEx (0/%1)...").arg(sysex_tx_queue_.size()));
-    sysex_timer_->start(0);
+    for (const auto& pkt : *sysex_tx_queue_) {
+        if (isSyxgEndBatch(pkt)) {
+            sysex_tx_has_end_batch_ = true;
+        }
+        if (isSyxgVstCommand(pkt)) {
+            sysex_tx_has_vst_ = true;
+        }
+        if (isSyxgEngineConfigCommand(pkt)) {
+            sysex_tx_has_engine_cfg_ = true;
+        }
+    }
+    showTransientStatusMessage(
+        QStringLiteral("Sending project SysEx (0/%1)...").arg(sysex_tx_queue_->size()), 0);
+    if (sysex_timer_) {
+        sysex_timer_->start(0);
+    }
 }
 
 void MainWindow::onSendNextSysExPacket() {
-    if (!backend_.isOpen() || sysex_tx_index_ >= sysex_tx_queue_.size()) {
-        const size_t count = sysex_tx_queue_.size();
+    if (!backend_.isOpen() || !sysex_tx_queue_ || sysex_tx_index_ >= sysex_tx_queue_->size()) {
+        const size_t count = sysex_tx_queue_ ? sysex_tx_queue_->size() : 0;
         const size_t bytes = sysex_tx_bytes_;
-        sysex_tx_queue_.clear();
-        sysex_tx_index_ = 0;
+        cancelSysExSend();
         if (count > 0) {
-            statusBar()->showMessage(
+            showTransientStatusMessage(
                 QStringLiteral("Project SysEx sent (%1 packets, %2 bytes).")
                     .arg(count)
                     .arg(bytes),
@@ -2991,46 +3531,134 @@ void MainWindow::onSendNextSysExPacket() {
         return;
     }
 
-    const auto& pkt = sysex_tx_queue_[sysex_tx_index_];
-    if (!backend_.sendSysEx(pkt, true)) {
-        const size_t failed_at = sysex_tx_index_ + 1;
-        sysex_tx_queue_.clear();
-        sysex_tx_index_ = 0;
-        statusBar()->showMessage(
-            QStringLiteral("Failed sending SysEx packet %1.").arg(failed_at), 5000);
-        return;
+    constexpr int kMaxNonBlockingRetries = 100;
+    const auto& pkt = (*sysex_tx_queue_)[sysex_tx_index_];
+    if (sysex_tx_drain_pending_) {
+        const int rc = backend_.drainOutputStatus();
+        if (rc > 0 || rc == -EAGAIN) {
+            if (++sysex_tx_retry_count_ > kMaxNonBlockingRetries) {
+                const size_t failed_at = sysex_tx_index_ + 1;
+                cancelSysExSend();
+                showTransientStatusMessage(
+                    QStringLiteral("Timed out draining SysEx packet %1.").arg(failed_at),
+                    5000, true);
+                return;
+            }
+            if (sysex_timer_) {
+                sysex_timer_->start(2);
+            }
+            return;
+        }
+        if (rc < 0) {
+            const size_t failed_at = sysex_tx_index_ + 1;
+            cancelSysExSend();
+            showTransientStatusMessage(
+                QStringLiteral("Failed draining SysEx packet %1.").arg(failed_at),
+                5000, true);
+            return;
+        }
+        sysex_tx_drain_pending_ = false;
+        sysex_tx_retry_count_ = 0;
+    } else {
+        const SysExSendResult res = backend_.trySendSysEx(pkt, true);
+        if (res == SysExSendResult::WouldBlock || res == SysExSendResult::DrainPending) {
+            if (res == SysExSendResult::DrainPending) {
+                sysex_tx_drain_pending_ = true;
+            }
+            if (++sysex_tx_retry_count_ > kMaxNonBlockingRetries) {
+                const size_t failed_at = sysex_tx_index_ + 1;
+                cancelSysExSend();
+                showTransientStatusMessage(
+                    QStringLiteral("Timed out sending SysEx packet %1.").arg(failed_at),
+                    5000, true);
+                return;
+            }
+            if (sysex_timer_) {
+                sysex_timer_->start(2);
+            }
+            return;
+        }
+        if (res == SysExSendResult::Error) {
+            const size_t failed_at = sysex_tx_index_ + 1;
+            cancelSysExSend();
+            showTransientStatusMessage(
+                QStringLiteral("Failed sending SysEx packet %1.").arg(failed_at),
+                5000, true);
+            return;
+        }
+        sysex_tx_retry_count_ = 0;
     }
 
     sysex_tx_bytes_ += pkt.size();
     ++sysex_tx_index_;
-    const size_t total = sysex_tx_queue_.size();
-    statusBar()->showMessage(
-        QStringLiteral("Sending project SysEx (%1/%2)...").arg(sysex_tx_index_).arg(total));
+    const size_t total = sysex_tx_queue_->size();
+    showTransientStatusMessage(
+        QStringLiteral("Sending project SysEx (%1/%2)...").arg(sysex_tx_index_).arg(total), 0);
 
     if (sysex_tx_index_ < total) {
-        const int base_ms = std::clamp(song_.sysex_pacing_ms, 1, 50);
-        const int delay_ms = base_ms + (pkt.size() > 1024 ? 2 : 0);
-        sysex_timer_->start(delay_ms);
+        const int delay_ms = computeSysExPacketDelayMs(song_.sysex_pacing_ms, pkt.size());
+        if (sysex_timer_) {
+            sysex_timer_->start(delay_ms);
+        }
     } else {
         const size_t bytes = sysex_tx_bytes_;
-        sysex_tx_queue_.clear();
+        const bool has_end_batch = sysex_tx_has_end_batch_;
+        const bool has_vst = sysex_tx_has_vst_;
+        const bool has_engine_cfg = sysex_tx_has_engine_cfg_;
+        sysex_tx_queue_.reset();
         sysex_tx_index_ = 0;
-        statusBar()->showMessage(
-            QStringLiteral("Project SysEx sent (%1 packets, %2 bytes).")
-                .arg(total)
-                .arg(bytes),
-            5000);
+        sysex_tx_drain_pending_ = false;
+        sysex_tx_retry_count_ = 0;
+        if (has_end_batch && sysex_cooldown_timer_) {
+            const int cooldown_ms = has_vst ? 900 : 400;
+            sysex_tx_completed_packets_ = total;
+            sysex_tx_completed_bytes_ = bytes;
+            sysex_cooldown_active_ = true;
+            sysex_cooldown_timer_->start(cooldown_ms);
+            if (has_engine_cfg) {
+                showTransientStatusMessage(
+                    QStringLiteral("Restoring synth state (%1 ms cooldown; engine restart takes ~2-4s if changed)...")
+                        .arg(cooldown_ms),
+                    0);
+            } else {
+                showTransientStatusMessage(
+                    QStringLiteral("Restoring synth state (%1 ms cooldown)...").arg(cooldown_ms),
+                    0);
+            }
+        } else {
+            showTransientStatusMessage(
+                QStringLiteral("Project SysEx sent (%1 packets, %2 bytes).")
+                    .arg(total)
+                    .arg(bytes),
+                5000);
+        }
     }
+}
+
+void MainWindow::onSysExCooldownFinished() {
+    if (!sysex_cooldown_active_) {
+        return;
+    }
+    sysex_cooldown_active_ = false;
+    const size_t total = sysex_tx_completed_packets_;
+    const size_t bytes = sysex_tx_completed_bytes_;
+    sysex_tx_completed_packets_ = 0;
+    sysex_tx_completed_bytes_ = 0;
+    showTransientStatusMessage(
+        QStringLiteral("Project SysEx sent (%1 packets, %2 bytes).")
+            .arg(total)
+            .arg(bytes),
+        5000);
 }
 
 void MainWindow::onSendSysExReset(SysExResetType type) {
     if (!backend_.isOpen()) {
-        statusBar()->showMessage(QStringLiteral("ALSA backend is not open."), 3000);
+        showTransientStatusMessage(QStringLiteral("ALSA backend is not open."), 3000);
         return;
     }
     const auto bytes = buildSysExReset(type);
     if (backend_.sendSysEx(bytes, true)) {
-        statusBar()->showMessage(
+        showTransientStatusMessage(
             QStringLiteral("Sent SysEx: %1 (%2 bytes)")
                 .arg(QString::fromLatin1(sysExResetName(type)))
                 .arg(bytes.size()),
@@ -3057,7 +3685,7 @@ void MainWindow::onSendCustomSysEx() {
         return;
     }
     backend_.sendSysEx(bytes, true);
-    statusBar()->showMessage(QStringLiteral("Sent custom SysEx (%1 bytes)").arg(bytes.size()), 3000);
+    showTransientStatusMessage(QStringLiteral("Sent custom SysEx (%1 bytes)").arg(bytes.size()), 3000);
 }
 
 void MainWindow::onReloadDemoSong() {
@@ -3065,7 +3693,7 @@ void MainWindow::onReloadDemoSong() {
 }
 
 void MainWindow::onSendClockToggled(bool enabled) {
-    engine_.setSendMidiClock(enabled);
+    setSendMidiClock(enabled, true);
 }
 
 void MainWindow::onSongModified() {
@@ -3206,9 +3834,10 @@ void MainWindow::onPollTelemetry() {
             position_edit_->setText(
                 QStringLiteral("CI %1/%2:%3").arg(ci_bar).arg(ci_total_bars).arg(ci_beat));
         }
-        statusBar()->showMessage(
+        showTransientStatusMessage(
             QStringLiteral("Count-In: Bar %1/%2 — Beat %3").arg(ci_bar).arg(ci_total_bars).arg(ci_beat),
-            500);
+            500,
+            true);
         if (playing != last_ui_playing_) {
             updateTransportPlayIcon(playing);
         }
@@ -3216,7 +3845,7 @@ void MainWindow::onPollTelemetry() {
     } else {
         if (last_ui_counting_in_) {
             last_ui_counting_in_ = false;
-            statusBar()->clearMessage();
+            clearTransientStatusMessage();
             syncPositionToViews(auditioning_block_ ? block_position_tick_ : ui_position_tick_);
         }
         if (auditioning_block_) {
@@ -3286,7 +3915,9 @@ void MainWindow::onPollTelemetry() {
     MidiMessage msg;
     while (engine_.popMidiInMessage(msg)) {
         if (midi_in_label_) {
-            midi_in_label_->setText(QStringLiteral(" MIDI In: %1 ").arg(describeMidiMessageShort(msg)));
+            const QString txt = QStringLiteral("MIDI In: %1").arg(describeMidiMessageShort(msg));
+            midi_in_label_->setText(txt);
+            midi_in_label_->setToolTip(txt);
         }
     }
 

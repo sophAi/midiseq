@@ -152,7 +152,7 @@ std::vector<uint8_t> SmfIo::exportSongToBytes(const Song& song) {
         trk.push_back(24);  // MIDI clocks per metronome click
         trk.push_back(8);   // 32nd notes per 24 clocks
 
-        // Tempo meta event(s)
+        // Merge Tempo meta events (0xFF 0x51) and named Markers (0xFF 0x06) chronologically.
         auto writeTempoMeta = [&](uint32_t delta, double bpm_val) {
             const double safe_bpm = std::isfinite(bpm_val) ? std::clamp(bpm_val, 20.0, 400.0) : 120.0;
             const uint32_t us_per_beat = static_cast<uint32_t>(std::llround(60'000'000.0 / safe_bpm));
@@ -164,20 +164,45 @@ std::vector<uint8_t> SmfIo::exportSongToBytes(const Song& song) {
             trk.push_back(static_cast<uint8_t>((us_per_beat >> 8) & 0xFF));
             trk.push_back(static_cast<uint8_t>(us_per_beat & 0xFF));
         };
-        writeTempoMeta(0, song.effectiveBpmAtTick(0));
+        struct ConductorItem {
+            Tick tick = 0;
+            bool is_marker = false;
+            double bpm = 120.0;
+            std::string text;
+        };
+        std::vector<ConductorItem> cond_items;
         const auto compiled_tempos = song.compileTempoEvents();
-        if (!compiled_tempos.empty()) {
-            std::vector<TempoEvent> sorted_tempos = compiled_tempos;
-            std::stable_sort(sorted_tempos.begin(), sorted_tempos.end(),
-                             [](const TempoEvent& a, const TempoEvent& b) { return a.tick < b.tick; });
-            Tick prev_t = 0;
-            for (const auto& te : sorted_tempos) {
-                if (te.tick <= 0) continue;
-                const uint32_t delta = static_cast<uint32_t>(
-                    std::min<Tick>(te.tick - prev_t, 0x0FFFFFFFLL));
-                writeTempoMeta(delta, te.bpm);
-                prev_t = te.tick;
+        for (const auto& te : compiled_tempos) {
+            if (te.tick <= 0) continue;
+            cond_items.push_back({te.tick, false, te.bpm, {}});
+        }
+        for (const auto& m : song.markers) {
+            if (m.name.empty() || m.tick < 0) continue;
+            cond_items.push_back({m.tick, true, 0.0, m.name});
+        }
+        std::stable_sort(cond_items.begin(), cond_items.end(),
+                         [](const ConductorItem& a, const ConductorItem& b) {
+                             if (a.tick != b.tick) return a.tick < b.tick;
+                             return static_cast<int>(a.is_marker) < static_cast<int>(b.is_marker);
+                         });
+
+        writeTempoMeta(0, song.effectiveBpmAtTick(0));
+        Tick prev_t = 0;
+        for (const auto& ci : cond_items) {
+            const uint32_t delta = static_cast<uint32_t>(
+                std::min<Tick>(std::max<Tick>(0, ci.tick - prev_t), 0x0FFFFFFFLL));
+            if (ci.is_marker) {
+                writeVlq(trk, delta);
+                trk.push_back(0xFF);
+                trk.push_back(0x06);
+                writeVlq(trk, static_cast<uint32_t>(ci.text.size()));
+                for (char c : ci.text) {
+                    trk.push_back(static_cast<uint8_t>(c));
+                }
+            } else {
+                writeTempoMeta(delta, ci.bpm);
             }
+            prev_t = std::max(prev_t, ci.tick);
         }
 
         // End of Track

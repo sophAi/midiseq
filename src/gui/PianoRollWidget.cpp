@@ -637,6 +637,10 @@ protected:
                                k == Qt::Key_4 || k == Qt::Key_6 || k == Qt::Key_7 ||
                                k == Qt::Key_8 || k == Qt::Key_9);
                 const bool claim_top_digits = !keypad && (k >= Qt::Key_0 && k <= Qt::Key_9);
+                const bool claim_qwerty =
+                    !keypad && (PianoRollWidget::qwertyKeyToSemitoneOffset(k) >= 0);
+                const bool claim_oct =
+                    !keypad && (k == Qt::Key_BracketLeft || k == Qt::Key_BracketRight);
                 const bool claim_edit =
                     (k == Qt::Key_Insert || k == Qt::Key_Delete || k == Qt::Key_Backspace ||
                      k == Qt::Key_Return || k == Qt::Key_Enter || k == Qt::Key_Escape ||
@@ -645,7 +649,7 @@ protected:
                      k == Qt::Key_Up || k == Qt::Key_Down || k == Qt::Key_Left || k == Qt::Key_Right ||
                      k == Qt::Key_PageUp || k == Qt::Key_PageDown ||
                      k == Qt::Key_Home || k == Qt::Key_End);
-                if (claim_keypad || claim_top_digits || claim_edit) {
+                if (claim_keypad || claim_top_digits || claim_qwerty || claim_oct || claim_edit) {
                     ke->accept();
                     return true;
                 }
@@ -1748,6 +1752,21 @@ PianoRollWidget::PianoRollWidget(Song& song,
     bar->addWidget(ghost_check_);
     bar->addWidget(alg_overlay_check_);
 
+    bar->addWidget(new QLabel(QStringLiteral("Oct:"), bar_parent));
+    oct_spin_ = new QSpinBox(bar_parent);
+    oct_spin_->setObjectName(QStringLiteral("pianoRollOctSpin"));
+    oct_spin_->setRange(1, 7);
+    oct_spin_->setValue(base_octave_);
+    oct_spin_->setFixedWidth(44);
+    oct_spin_->setToolTip(QStringLiteral("Base octave for QWERTY note entry (1-7; [ = -Oct, ] = +Oct; keys Z,S,X,D,C,V,G,B,H,N,J,M)"));
+    bar->addWidget(oct_spin_);
+
+    follow_note_check_ = new QCheckBox(QStringLiteral("Follow"), bar_parent);
+    follow_note_check_->setObjectName(QStringLiteral("pianoRollFollowNoteCheck"));
+    follow_note_check_->setChecked(follow_note_on_input_);
+    follow_note_check_->setToolTip(QStringLiteral("Automatically scroll the Piano Roll viewport to keep newly entered notes and octave changes in view"));
+    bar->addWidget(follow_note_check_);
+
     ScrollableToolbar* lane_toolbar_scroll = nullptr;
     QWidget* lane_bar_parent = bar_parent;
     QHBoxLayout* lane_bar = bar;
@@ -1939,6 +1958,10 @@ PianoRollWidget::PianoRollWidget(Song& song,
         alg_cache_dirty_ = true;
         note_canvas_->update();
     });
+    connect(oct_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, [this](int v) { setBaseOctave(v); });
+    connect(follow_note_check_, &QCheckBox::toggled,
+            this, [this](bool checked) { setFollowNoteOnInput(checked); });
 
     // Wire controller lane controls
     connect(lane_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
@@ -2380,8 +2403,143 @@ void PianoRollWidget::scrollToPitch(uint8_t pitch) {
     note_scroll_->verticalScrollBar()->setValue(std::max(0, target_y - half));
 }
 
-void PianoRollWidget::commitEdit(MidiBlock before, const MidiBlock& after, const QString& description) {
-    pushBlockEdit(undo_stack_, song_, block_id_, std::move(before), after, description, on_block_edited_);
+void PianoRollWidget::commitEdit(MidiBlock before,
+                                 const MidiBlock& after,
+                                 const QString& description,
+                                 int merge_id,
+                                 uint64_t merge_key) {
+    pushBlockEdit(undo_stack_, song_, block_id_, std::move(before), after, description,
+                  on_block_edited_, merge_id, merge_key);
+}
+
+bool PianoRollWidget::adjustLaneValuesForNotes(MidiBlock& target_blk,
+                                               const std::vector<uint64_t>& note_ids,
+                                               int dir,
+                                               bool fine,
+                                               uint8_t fallback_ch,
+                                               QString* readout_out) const {
+    if (note_ids.empty() || dir == 0) {
+        return false;
+    }
+
+    if (lane_mode_ == ControllerLaneMode::Velocity) {
+        bool changed = false;
+        const int step_v = fine ? 1 : 8;
+        int lead_vel = -1;
+        int lead_pitch = 60;
+        for (uint64_t id : note_ids) {
+            if (auto* n = target_blk.findNote(id)) {
+                const int nv = std::clamp(static_cast<int>(n->velocity) + dir * step_v, 1, 127);
+                if (nv != n->velocity) {
+                    n->velocity = static_cast<uint8_t>(nv);
+                    changed = true;
+                }
+                if (lead_vel < 0) {
+                    lead_vel = n->velocity;
+                    lead_pitch = n->pitch;
+                }
+            }
+        }
+        if (changed && readout_out && lead_vel >= 0) {
+            if (note_ids.size() > 1) {
+                *readout_out = QStringLiteral("Vel (%1 notes): %2")
+                                   .arg(note_ids.size())
+                                   .arg(lead_vel);
+            } else {
+                const QString nn = QString::fromStdString(
+                    TrackerProjection::formatNoteName(static_cast<uint8_t>(std::clamp(lead_pitch, 0, 127))));
+                *readout_out = QStringLiteral("Vel: %1 %2").arg(nn).arg(lead_vel);
+            }
+        }
+        return changed;
+    }
+
+    std::vector<Tick> ticks;
+    ticks.reserve(note_ids.size());
+    for (uint64_t id : note_ids) {
+        if (const auto* n = target_blk.findNote(id)) {
+            ticks.push_back(n->start_tick);
+        }
+    }
+    if (ticks.empty()) {
+        return false;
+    }
+    std::sort(ticks.begin(), ticks.end());
+    ticks.erase(std::unique(ticks.begin(), ticks.end()), ticks.end());
+
+    if (lane_mode_ == ControllerLaneMode::PitchBend) {
+        const int step_pb = fine ? 64 : 512;
+        std::vector<std::pair<Tick, int16_t>> updates;
+        updates.reserve(ticks.size());
+        bool changed = false;
+        for (Tick t : ticks) {
+            int cur_pb = 0;
+            bool exact = false;
+            for (const auto& ev : target_blk.pitchBendEvents()) {
+                if (ev.tick <= t) cur_pb = ev.value;
+                if (ev.tick == t) exact = true;
+            }
+            const int16_t new_pb = static_cast<int16_t>(std::clamp(cur_pb + dir * step_pb, -8192, 8191));
+            if (new_pb != cur_pb || !exact) {
+                changed = true;
+            }
+            updates.emplace_back(t, new_pb);
+        }
+        for (const auto& [t, new_pb] : updates) {
+            target_blk.setPitchBendEvent(t, new_pb, fallback_ch);
+        }
+        if (changed && readout_out && !updates.empty()) {
+            const int v = updates.front().second;
+            if (updates.size() > 1) {
+                *readout_out = QStringLiteral("PB (%1 pts): %2%3")
+                                   .arg(updates.size())
+                                   .arg(v > 0 ? QStringLiteral("+") : QString())
+                                   .arg(v);
+            } else {
+                *readout_out = QStringLiteral("PB: %1%2")
+                                   .arg(v > 0 ? QStringLiteral("+") : QString())
+                                   .arg(v);
+            }
+        }
+        return changed;
+    }
+
+    // ControlChange lane (supports discrete bound Dummy CC step=1 within 0..max_v)
+    const uint8_t cc_num = activeCcNumber();
+    const int max_v = activeCcMaxValue();
+    const int step_cc = (max_v < 127) ? 1 : (fine ? 1 : 8);
+    const int default_cc = (max_v < 127) ? 0 : 64;
+    std::vector<std::pair<Tick, uint8_t>> updates;
+    updates.reserve(ticks.size());
+    bool changed = false;
+    for (Tick t : ticks) {
+        int cur_cc = default_cc;
+        bool exact = false;
+        for (const auto& ev : target_blk.ccEvents()) {
+            if (ev.cc_number == cc_num && ev.tick <= t) cur_cc = ev.value;
+            if (ev.cc_number == cc_num && ev.tick == t) exact = true;
+        }
+        const uint8_t new_cc = static_cast<uint8_t>(std::clamp(cur_cc + dir * step_cc, 0, max_v));
+        if (new_cc != cur_cc || !exact) {
+            changed = true;
+        }
+        updates.emplace_back(t, new_cc);
+    }
+    for (const auto& [t, new_cc] : updates) {
+        target_blk.setCCEvent(t, cc_num, new_cc, fallback_ch);
+    }
+    if (changed && readout_out && !updates.empty()) {
+        const QString val_lbl = activeCcValueLabel(updates.front().second);
+        if (updates.size() > 1) {
+            *readout_out = QStringLiteral("CC%1 (%2 pts): %3")
+                               .arg(cc_num)
+                               .arg(updates.size())
+                               .arg(val_lbl);
+        } else {
+            *readout_out = QStringLiteral("CC%1: %2").arg(cc_num).arg(val_lbl);
+        }
+    }
+    return changed;
 }
 
 uint64_t PianoRollWidget::addNoteProgrammatic(Tick start_tick,
@@ -2518,6 +2676,76 @@ uint64_t PianoRollWidget::findNoteAtCell(Tick tick, int pitch) const noexcept {
         }
     }
     return 0;
+}
+
+uint64_t PianoRollWidget::findNoteStartingAtCell(Tick tick, int pitch) const noexcept {
+    const auto* blk = currentBlock();
+    if (!blk) return 0;
+    const auto& notes = blk->notes();
+    const Tick step = keyboardStepTicks();
+    for (size_t i = notes.size(); i > 0; --i) {
+        const auto& n = notes[i - 1];
+        if (n.pitch == pitch && n.start_tick >= tick && n.start_tick < tick + step) {
+            return n.id;
+        }
+    }
+    return 0;
+}
+
+int PianoRollWidget::qwertyKeyToSemitoneOffset(int qt_key) noexcept {
+    switch (qt_key) {
+        // Unified single-octave entry (Scheme Q2: C..B). Use [ / ] to change octave.
+        case Qt::Key_Z: return 0;   // C
+        case Qt::Key_S: return 1;   // C#
+        case Qt::Key_X: return 2;   // D
+        case Qt::Key_D: return 3;   // D#
+        case Qt::Key_C: return 4;   // E
+        case Qt::Key_V: return 5;   // F
+        case Qt::Key_G: return 6;   // F#
+        case Qt::Key_B: return 7;   // G
+        case Qt::Key_H: return 8;   // G#
+        case Qt::Key_N: return 9;   // A
+        case Qt::Key_J: return 10;  // A#
+        case Qt::Key_M: return 11;  // B
+        default: return -1;
+    }
+}
+
+void PianoRollWidget::setBaseOctave(int oct) {
+    base_octave_ = std::clamp(oct, 1, 7);
+    if (oct_spin_) {
+        QSignalBlocker sb(oct_spin_);
+        oct_spin_->setValue(base_octave_);
+    }
+    setLaneReadout(QStringLiteral("Oct: %1 (C%1–B%1)").arg(base_octave_));
+    if (follow_note_on_input_) {
+        const int center_pitch = std::clamp((base_octave_ + 1) * 12 + 5, 0, 127);
+        scrollToPitch(static_cast<uint8_t>(center_pitch));
+    }
+}
+
+void PianoRollWidget::setFollowNoteOnInput(bool follow) {
+    follow_note_on_input_ = follow;
+    if (follow_note_check_) {
+        QSignalBlocker sb(follow_note_check_);
+        follow_note_check_->setChecked(follow_note_on_input_);
+    }
+}
+
+void PianoRollWidget::scrollToNote(Tick tick, uint8_t pitch) {
+    if (!note_scroll_) return;
+    const double ppt = pixelsPerTick();
+    const Tick step = keyboardStepTicks();
+    const int cx = kKeyWidth + static_cast<int>(std::llround(static_cast<double>(std::max<Tick>(0, tick)) * ppt));
+    const int cw = std::max(8, static_cast<int>(std::llround(static_cast<double>(step) * ppt)));
+    const int cy = kRulerHeight + (127 - std::clamp<int>(pitch, 0, 127)) * kRowHeight;
+    note_scroll_->ensureVisible(cx + cw / 2, cy + kRowHeight / 2, std::max(40, cw), kRowHeight * 2);
+}
+
+void PianoRollWidget::followEnteredNote(Tick tick, uint8_t pitch) {
+    if (follow_note_on_input_) {
+        scrollToNote(tick, pitch);
+    }
 }
 
 void PianoRollWidget::clearRangeSelection() {
@@ -3117,67 +3345,17 @@ bool PianoRollWidget::handleKeyInput(int qt_key, Qt::KeyboardModifiers modifiers
         }
         if (is_plus || is_minus) {
             const int dir = is_plus ? 1 : -1;
-            if (lane_mode_ == ControllerLaneMode::Velocity) {
-                bool changed = false;
-                for (uint64_t id : selected_note_ids_) {
-                    if (auto* n = blk->findNote(id)) {
-                        const int nv = std::clamp(static_cast<int>(n->velocity) + dir * (shift ? 1 : 8), 1, 127);
-                        if (nv != n->velocity) {
-                            n->velocity = static_cast<uint8_t>(nv);
-                            changed = true;
-                        }
-                    }
-                }
-                if (changed) {
-                    kbd_edit_dirty_ = true;
+            const bool changed = adjustLaneValuesForNotes(*blk, selected_note_ids_, dir, shift, note_ch);
+            if (changed) {
+                kbd_edit_dirty_ = true;
+                if (lane_mode_ == ControllerLaneMode::Velocity) {
                     if (const auto* pn = blk->findNote(selected_note_id_)) {
                         emit previewNoteRequested(note_ch, pn->pitch, pn->velocity);
                     }
                     if (note_canvas_) note_canvas_->update();
-                    if (lane_canvas_) lane_canvas_->update();
-                }
-            } else {
-                std::vector<Tick> ticks;
-                ticks.reserve(selected_note_ids_.size());
-                for (uint64_t id : selected_note_ids_) {
-                    if (const auto* n = blk->findNote(id)) {
-                        ticks.push_back(n->start_tick);
-                    }
-                }
-                std::sort(ticks.begin(), ticks.end());
-                ticks.erase(std::unique(ticks.begin(), ticks.end()), ticks.end());
-                if (lane_mode_ == ControllerLaneMode::PitchBend) {
-                    std::vector<std::pair<Tick, int16_t>> updates;
-                    updates.reserve(ticks.size());
-                    for (Tick t : ticks) {
-                        int cur_pb = 0;
-                        for (const auto& ev : blk->pitchBendEvents()) {
-                            if (ev.tick <= t) cur_pb = ev.value;
-                        }
-                        updates.emplace_back(
-                            t, static_cast<int16_t>(std::clamp(cur_pb + dir * (shift ? 64 : 512), -8192, 8191)));
-                    }
-                    for (const auto& [t, new_pb] : updates) {
-                        blk->setPitchBendEvent(t, new_pb, note_ch);
-                    }
                 } else {
-                    const uint8_t cc_num = activeCcNumber();
-                    std::vector<std::pair<Tick, uint8_t>> updates;
-                    updates.reserve(ticks.size());
-                    for (Tick t : ticks) {
-                        int cur_cc = 64;
-                        for (const auto& ev : blk->ccEvents()) {
-                            if (ev.cc_number == cc_num && ev.tick <= t) cur_cc = ev.value;
-                        }
-                        updates.emplace_back(
-                            t, static_cast<uint8_t>(std::clamp(cur_cc + dir * (shift ? 1 : 8), 0, 127)));
-                    }
-                    for (const auto& [t, new_cc] : updates) {
-                        blk->setCCEvent(t, cc_num, new_cc, note_ch);
-                    }
+                    updateLaneBadges();
                 }
-                kbd_edit_dirty_ = true;
-                updateLaneBadges();
                 if (lane_canvas_) lane_canvas_->update();
             }
             updateKeyboardReadout();
@@ -3187,9 +3365,24 @@ bool PianoRollWidget::handleKeyInput(int qt_key, Qt::KeyboardModifiers modifiers
     }
 
     // -----------------------------------------------------------------------
-    // Mouse-selected note 2-digit duration entry (1..99 steps + Enter)
+    // Active 2-digit duration entry (mouse-selected OR cursor-on-start Scheme A+A1)
     // -----------------------------------------------------------------------
-    if (mouse_note_selected_ && selected_note_id_ != 0 && blk->findNote(selected_note_id_) != nullptr) {
+    const bool is_home = (qt_key == Qt::Key_Home) || (keypad && qt_key == Qt::Key_7);
+    const bool is_end = (qt_key == Qt::Key_End) || (keypad && qt_key == Qt::Key_1);
+    const bool is_nav_key =
+        (is_up || is_down || is_oct_up || is_oct_down || is_left || is_right || is_home || is_end);
+    const int qwerty_semi = !keypad ? qwertyKeyToSemitoneOffset(qt_key) : -1;
+
+    if (!keypad && (qt_key == Qt::Key_BracketLeft || qt_key == Qt::Key_BracketRight)) {
+        if (!len_num_buf_.isEmpty()) {
+            commitLengthInputBuffer(false);
+        }
+        setBaseOctave(base_octave_ + (qt_key == Qt::Key_BracketRight ? 1 : -1));
+        return true;
+    }
+
+    if ((mouse_note_selected_ || !len_num_buf_.isEmpty()) &&
+        selected_note_id_ != 0 && blk->findNote(selected_note_id_) != nullptr) {
         if (is_top_digit) {
             const QChar ch(QLatin1Char('0' + (qt_key - Qt::Key_0)));
             if (len_num_buf_.isEmpty()) {
@@ -3220,20 +3413,22 @@ bool PianoRollWidget::handleKeyInput(int qt_key, Qt::KeyboardModifiers modifiers
                 return true;
             }
             if (is_enter) {
-                commitLengthInputBuffer(true);
+                commitLengthInputBuffer(mouse_note_selected_);
                 return true;
             }
-            len_num_buf_.clear();
+            if (is_nav_key || qwerty_semi >= 0 || is_plus || is_minus) {
+                // Scheme A1: auto-commit buffered length when moving away, entering a note, or nudging +/-.
+                commitLengthInputBuffer(false);
+            } else {
+                len_num_buf_.clear();
+            }
         }
     }
 
     // -----------------------------------------------------------------------
     // Navigate / RangeSelect Mode (grid cell cursor)
     // -----------------------------------------------------------------------
-    const bool is_home = (qt_key == Qt::Key_Home) || (keypad && qt_key == Qt::Key_7);
-    const bool is_end = (qt_key == Qt::Key_End) || (keypad && qt_key == Qt::Key_1);
-    if (is_up || is_down || is_oct_up || is_oct_down || is_left || is_right ||
-        is_home || is_end) {
+    if (is_nav_key) {
         Tick next_tick = cursor_tick_;
         int next_pitch = cursor_pitch_;
         if (is_up) {
@@ -3279,6 +3474,52 @@ bool PianoRollWidget::handleKeyInput(int qt_key, Qt::KeyboardModifiers modifiers
         return false;
     }
 
+    if (is_top_digit) {
+        // Scheme A + A1: if cursor sits on a note's starting cell, start 2-digit length entry
+        // directly instead of stacking a duplicate note.
+        if (const uint64_t start_hit = findNoteStartingAtCell(cursor_tick_, cursor_pitch_);
+            start_hit != 0) {
+            has_range_sel_ = false;
+            mouse_note_selected_ = false;
+            selected_note_id_ = start_hit;
+            const QChar ch(QLatin1Char('0' + (qt_key - Qt::Key_0)));
+            if (ch != QLatin1Char('0')) {
+                len_num_buf_ = QString(ch);
+            }
+            updateKeyboardReadout();
+            if (note_canvas_) note_canvas_->update();
+            return true;
+        }
+    }
+
+    if (qwerty_semi >= 0) {
+        has_range_sel_ = false;
+        mouse_note_selected_ = false;
+        len_num_buf_.clear();
+        const int note_ch = (channel_ >= 0 && channel_ < kNumChannels)
+                                ? channel_
+                                : static_cast<int>(blk->default_channel);
+        const int pitch_i = std::clamp((base_octave_ + 1) * 12 + qwerty_semi, 0, 127);
+        const uint8_t pitch = static_cast<uint8_t>(pitch_i);
+        Tick raw_dur = step;
+        if (rememberLastNoteLength() && rememberedNoteDurationTicks() > 0) {
+            raw_dur = rememberedNoteDurationTicks();
+        }
+        const Tick dur = std::max<Tick>(1, (len > 0) ? std::min<Tick>(raw_dur, len - cursor_tick_) : raw_dur);
+        MidiBlock before = *blk;
+        MidiBlock after = *blk;
+        const uint64_t new_id = after.addNote(cursor_tick_, dur, pitch, 100, 0, note_ch);
+        selected_note_id_ = new_id;
+        cursor_pitch_ = pitch_i;
+        commitEdit(std::move(before), after, QStringLiteral("Add Note"));
+        emit previewNoteRequested(static_cast<uint8_t>(note_ch), pitch, 100);
+        followEnteredNote(cursor_tick_, pitch);
+        updateKeyboardReadout();
+        if (note_canvas_) note_canvas_->update();
+        if (lane_canvas_) lane_canvas_->update();
+        return true;
+    }
+
     if (is_ins || (is_top_digit && digit_units >= 1)) {
         has_range_sel_ = false;
         mouse_note_selected_ = false;
@@ -3295,20 +3536,76 @@ bool PianoRollWidget::handleKeyInput(int qt_key, Qt::KeyboardModifiers modifiers
         const Tick dur = std::max<Tick>(1, (len > 0) ? std::min<Tick>(raw_dur, len - cursor_tick_) : raw_dur);
         MidiBlock before = *blk;
         MidiBlock after = *blk;
-        const uint64_t new_id = after.addNote(cursor_tick_, dur,
-                                              static_cast<uint8_t>(std::clamp(cursor_pitch_, 0, 127)),
-                                              100, 0, note_ch);
+        const uint8_t note_pitch = static_cast<uint8_t>(std::clamp(cursor_pitch_, 0, 127));
+        const uint64_t new_id = after.addNote(cursor_tick_, dur, note_pitch, 100, 0, note_ch);
         if (is_top_digit && digit_units >= 1) {
             setRememberedNoteDurationTicks(dur);
         }
         selected_note_id_ = new_id;
         commitEdit(std::move(before), after, QStringLiteral("Add Note"));
-        emit previewNoteRequested(static_cast<uint8_t>(note_ch),
-                                  static_cast<uint8_t>(std::clamp(cursor_pitch_, 0, 127)), 100);
+        emit previewNoteRequested(static_cast<uint8_t>(note_ch), note_pitch, 100);
+        followEnteredNote(cursor_tick_, note_pitch);
         // Stay in Navigate Mode after adding a note.
         updateKeyboardReadout();
         if (note_canvas_) note_canvas_->update();
         if (lane_canvas_) lane_canvas_->update();
+        return true;
+    }
+
+    if (is_plus || is_minus) {
+        std::vector<uint64_t> target_ids;
+        if (has_range_sel_) {
+            target_ids = findNotesInRange();
+        } else if (const uint64_t start_hit = findNoteStartingAtCell(cursor_tick_, cursor_pitch_);
+                   start_hit != 0) {
+            target_ids = {start_hit};
+        }
+        if (target_ids.empty()) {
+            return false;
+        }
+        const int dir = is_plus ? 1 : -1;
+        const auto* lead_in = blk->findNote(target_ids.front());
+        const uint8_t note_ch = (channel_ >= 0 && channel_ < kNumChannels)
+                                    ? static_cast<uint8_t>(channel_)
+                                    : (lead_in ? lead_in->channel : blk->default_channel);
+        MidiBlock before = *blk;
+        MidiBlock after = *blk;
+        QString readout;
+        const bool changed = adjustLaneValuesForNotes(after, target_ids, dir, shift, note_ch, &readout);
+        if (changed) {
+            uint64_t merge_key = 14695981039346656037ULL;
+            auto mix = [&](uint64_t v) noexcept {
+                merge_key ^= v;
+                merge_key *= 1099511628211ULL;
+            };
+            mix(static_cast<uint64_t>(lane_mode_));
+            mix(static_cast<uint64_t>(activeCcNumber()));
+            mix(static_cast<uint64_t>(target_ids.size()));
+            for (uint64_t id : target_ids) {
+                mix(id);
+            }
+            const QString desc =
+                (lane_mode_ == ControllerLaneMode::Velocity)
+                    ? (target_ids.size() > 1 ? QStringLiteral("Adjust Notes Velocity")
+                                             : QStringLiteral("Adjust Note Velocity"))
+                    : (lane_mode_ == ControllerLaneMode::PitchBend
+                           ? QStringLiteral("Adjust Pitch Bend")
+                           : QStringLiteral("Adjust CC%1").arg(activeCcNumber()));
+            commitEdit(std::move(before), after, desc, /*merge_id=*/1001, merge_key);
+            selected_note_id_ = target_ids.front();
+            if (lane_mode_ == ControllerLaneMode::Velocity) {
+                if (const auto* pn = blk->findNote(selected_note_id_)) {
+                    emit previewNoteRequested(note_ch, pn->pitch, pn->velocity);
+                }
+                if (note_canvas_) note_canvas_->update();
+            } else {
+                updateLaneBadges();
+            }
+            if (!readout.isEmpty()) {
+                setLaneReadout(readout);
+            }
+            if (lane_canvas_) lane_canvas_->update();
+        }
         return true;
     }
 

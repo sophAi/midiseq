@@ -73,6 +73,7 @@ public:
     int selectionStartCol() const noexcept;
     int selectionEndCol() const noexcept;
 
+    static int qwertyKeyToSemitoneOffset(int qt_key) noexcept;
     void setBaseOctave(int oct);
     int baseOctave() const noexcept { return base_octave_; }
     void setEditStep(int step);
@@ -104,7 +105,6 @@ private:
     void commitLockedTransform();
     void cancelLockedTransform();
     void clearSelectionRange();
-    static int qwertyKeyToSemitoneOffset(int qt_key) noexcept;
 
     Song& song_;
     QUndoStack* undo_stack_ = nullptr;

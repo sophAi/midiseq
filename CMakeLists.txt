@@ -135,13 +135,15 @@ add_test(NAME midiseq_phase5_tests COMMAND midiseq_phase5_tests)
 # Qt6 Widgets GUI Skeleton (Cakewalk Pro Audio 9 style)
 # ---------------------------------------------------------------------------
 if(MIDISEQ_BUILD_GUI)
-    find_package(Qt6 6.2 COMPONENTS Widgets QUIET)
+    find_package(Qt6 6.2 COMPONENTS Widgets Network QUIET)
     if(Qt6_FOUND)
         add_library(midiseq_gui_lib STATIC
             src/gui/EventListWidget.cpp
             src/gui/EventListWidget.hpp
             src/gui/GlobalAutomationWidget.cpp
             src/gui/GlobalAutomationWidget.hpp
+            src/gui/HybridSynthsClient.cpp
+            src/gui/HybridSynthsClient.hpp
             src/gui/MainWindow.cpp
             src/gui/MainWindow.hpp
             src/gui/MidiPortsDialog.cpp
@@ -179,6 +181,7 @@ if(MIDISEQ_BUILD_GUI)
             PUBLIC
                 midiseq_core
                 Qt6::Widgets
+                Qt6::Network
         )
         target_compile_options(midiseq_gui_lib
             PRIVATE

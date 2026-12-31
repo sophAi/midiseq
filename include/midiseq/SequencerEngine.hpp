@@ -94,6 +94,9 @@ public:
     // Rec-Live-gated Metronome controls (Off / Audio / MIDI Ch10 Closed Hi-Hat)
     void setMetronomeMode(MetronomeMode mode) noexcept {
         metronome_mode_.store(static_cast<uint8_t>(mode), std::memory_order_relaxed);
+        audio_metronome_.setKeepAlive(
+            metronome_live_rec_active_.load(std::memory_order_relaxed) &&
+            mode == MetronomeMode::Audio);
     }
     MetronomeMode metronomeMode() const noexcept {
         return static_cast<MetronomeMode>(metronome_mode_.load(std::memory_order_relaxed));
@@ -106,9 +109,14 @@ public:
 
     void setLiveRecordingActive(bool active) noexcept {
         metronome_live_rec_active_.store(active, std::memory_order_relaxed);
+        audio_metronome_.setKeepAlive(
+            active && metronomeMode() == MetronomeMode::Audio);
     }
     bool isLiveRecordingActive() const noexcept {
         return metronome_live_rec_active_.load(std::memory_order_relaxed);
+    }
+    bool metronomeKeepAlive() const noexcept {
+        return audio_metronome_.keepAlive();
     }
 
     // Rec (Live) pre-roll Count-In (0 = Off, 1 = 1 Bar, 2 = 2 Bars; requires Metronome != Off)
@@ -246,7 +254,7 @@ private:
     // Transport / parameters
     std::atomic<double> bpm_{120.0};
     std::atomic<double> effective_bpm_{120.0};
-    std::atomic<bool> send_midi_clock_{true};
+    std::atomic<bool> send_midi_clock_{false};
     std::atomic<bool> midi_thru_{true};
     std::atomic<bool> live_input_enabled_{true};
     std::atomic<uint8_t> metronome_mode_{static_cast<uint8_t>(MetronomeMode::Audio)};

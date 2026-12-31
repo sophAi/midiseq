@@ -1,6 +1,30 @@
 #include "midiseq/AsyncSongCompiler.hpp"
 
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 namespace midiseq {
+
+namespace {
+
+void setBackgroundCompilerPriority() noexcept {
+#if defined(__linux__)
+    sched_param sp{};
+    sp.sched_priority = 0;
+    pthread_setschedparam(pthread_self(), SCHED_BATCH, &sp);
+    const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
+    if (tid > 0) {
+        setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 10);
+    }
+#endif
+}
+
+}  // namespace
 
 AsyncSongCompiler::AsyncSongCompiler(ResultCallback on_ready) : on_ready_(std::move(on_ready)) {}
 
@@ -112,6 +136,7 @@ bool AsyncSongCompiler::isBusy() const noexcept {
 }
 
 void AsyncSongCompiler::workerLoop() {
+    setBackgroundCompilerPriority();
     while (true) {
         Job job;
         {

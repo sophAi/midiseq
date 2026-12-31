@@ -26,13 +26,32 @@ public:
                      MidiBlock before,
                      MidiBlock after,
                      const QString& description,
-                     ApplyCallback on_applied)
+                     ApplyCallback on_applied,
+                     int merge_id = -1,
+                     uint64_t merge_key = 0)
         : QUndoCommand(description),
           song_(song),
           block_id_(block_id.toStdString()),
           before_(std::move(before)),
           after_(std::move(after)),
-          on_applied_(std::move(on_applied)) {}
+          on_applied_(std::move(on_applied)),
+          merge_id_(merge_id),
+          merge_key_(merge_key) {}
+
+    int id() const override { return merge_id_; }
+
+    bool mergeWith(const QUndoCommand* other) override {
+        if (merge_id_ < 0 || !other || other->id() != merge_id_) {
+            return false;
+        }
+        const auto* o = static_cast<const BlockEditCommand*>(other);
+        if (o->block_id_ != block_id_ || o->merge_key_ != merge_key_) {
+            return false;
+        }
+        after_ = o->after_;
+        setText(o->text());
+        return true;
+    }
 
     void undo() override {
         if (auto* blk = song_.findBlock(block_id_)) {
@@ -58,6 +77,8 @@ private:
     MidiBlock before_;
     MidiBlock after_;
     ApplyCallback on_applied_;
+    int merge_id_ = -1;
+    uint64_t merge_key_ = 0;
 };
 
 // Note: QUndoStack::push() immediately executes redo().
@@ -67,10 +88,12 @@ inline void pushBlockEdit(QUndoStack* stack,
                           MidiBlock before,
                           MidiBlock after,
                           const QString& description,
-                          BlockEditCommand::ApplyCallback on_applied) {
+                          BlockEditCommand::ApplyCallback on_applied,
+                          int merge_id = -1,
+                          uint64_t merge_key = 0) {
     if (stack) {
         stack->push(new BlockEditCommand(song, block_id, std::move(before), std::move(after),
-                                         description, std::move(on_applied)));
+                                         description, std::move(on_applied), merge_id, merge_key));
     } else if (auto* blk = song.findBlock(block_id.toStdString())) {
         *blk = std::move(after);
         if (on_applied) {
@@ -389,6 +412,57 @@ inline void pushGlobalAutomationEdit(QUndoStack* stack,
             song, std::move(before), std::move(after), description, std::move(on_applied)));
     } else {
         after.applyTo(song);
+        if (on_applied) on_applied();
+    }
+}
+
+// Snapshot-based undoable command for Song::markers (Markers & Vertical Divider Lines).
+class SongMarkersCommand final : public QUndoCommand {
+public:
+    using ApplyCallback = std::function<void()>;
+
+    SongMarkersCommand(Song& song,
+                       std::vector<TimelineMarker> before,
+                       std::vector<TimelineMarker> after,
+                       const QString& description,
+                       ApplyCallback on_applied)
+        : QUndoCommand(description),
+          song_(song),
+          before_(std::move(before)),
+          after_(std::move(after)),
+          on_applied_(std::move(on_applied)) {}
+
+    void undo() override {
+        song_.markers = before_;
+        song_.normalizeMarkers();
+        if (on_applied_) on_applied_();
+    }
+
+    void redo() override {
+        song_.markers = after_;
+        song_.normalizeMarkers();
+        if (on_applied_) on_applied_();
+    }
+
+private:
+    Song& song_;
+    std::vector<TimelineMarker> before_;
+    std::vector<TimelineMarker> after_;
+    ApplyCallback on_applied_;
+};
+
+inline void pushSongMarkersEdit(QUndoStack* stack,
+                                Song& song,
+                                std::vector<TimelineMarker> before,
+                                std::vector<TimelineMarker> after,
+                                const QString& description,
+                                SongMarkersCommand::ApplyCallback on_applied) {
+    if (stack) {
+        stack->push(new SongMarkersCommand(
+            song, std::move(before), std::move(after), description, std::move(on_applied)));
+    } else {
+        song.markers = std::move(after);
+        song.normalizeMarkers();
         if (on_applied) on_applied();
     }
 }
